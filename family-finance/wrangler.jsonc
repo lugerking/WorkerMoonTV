@@ -1,0 +1,28 @@
+{
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "family-finance",
+  "main": "index.js",
+  "compatibility_date": "2026-09-01",
+  "routes": [
+    {
+      "pattern": "family.lhq666.cc.cd",
+      "custom_domain": true
+    }
+  ],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "family-finance-db",
+      "database_id": "e8955043-112f-43dc-80b9-bc16e09ceb69"
+    }
+  ],
+  "kv_namespaces": [
+    {
+      "binding": "KV",
+      "id": "23e2fef88ce345448fc4a1935e6b51ff"
+    }
+  ],
+  "observability": {
+    "enabled": false
+  }
+}

@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>数据汇总 — 家庭财务填报统计</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>💰</text></svg>">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">💰 家庭财务填报统计</div>
+  <div class="userbox" id="userBox"></div>
+</header>
+
+<nav class="navbar">
+  <a href="/">首页</a>
+  <a href="/report.html">我的账单</a>
+  <a href="/summary.html">数据汇总</a>
+  <a href="/admin.html" id="navAdmin">管理员</a>
+  <span class="spacer"></span>
+</nav>
+
+<main class="container">
+  <div id="tip" class="tip hidden"></div>
+
+  <!-- 汇总区间 -->
+  <section class="card">
+    <h2>汇总区间</h2>
+    <div class="row">
+      <label class="row">起始月 <input type="month" id="fromMonth"></label>
+      <label class="row">结束月 <input type="month" id="toMonth"></label>
+      <button class="primary" id="btnQuery">查询</button>
+      <button id="btnLast3">近 3 个月</button>
+      <button id="btnLast6">近 6 个月</button>
+      <button id="btnLast12">近 12 个月</button>
+      <button id="btnThisYear">今年至今</button>
+      <span class="muted" id="rangeHint"></span>
+    </div>
+    <p class="muted" style="margin:8px 0 0">区间最多 24 个月；支出为「财产差额」推导值，首月账单不可计算，不计入合计。</p>
+  </section>
+
+  <!-- 区间汇总卡片 -->
+  <section class="card">
+    <h2>区间汇总</h2>
+    <div class="stats" id="sumCards"></div>
+  </section>
+
+  <!-- 月度汇总大表 -->
+  <section class="card">
+    <h2>家庭资产汇总 <button class="mini" id="btnExportSum">导出 Excel</button></h2>
+    <table id="sumTable">
+      <thead>
+        <!-- 初始占位，实际表头由 summary.js 按成员动态生成 -->
+        <tr>
+          <th>月份</th>
+          <th class="num">家庭总资产(元)</th>
+          <th class="num">收入(元)</th>
+          <th class="num">推导支出(元)</th>
+          <th class="num">大额支出(元)</th>
+          <th class="num">日常支出(元)</th>
+          <th>填报</th>
+          <th>说明</th>
+        </tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+  </section>
+
+  <!-- 收入明细汇总 -->
+  <section class="card">
+    <h2>家庭收入明细 <button class="mini" id="btnExportIncome">导出 Excel</button></h2>
+    <table id="incomeDetailTable">
+      <thead></thead>
+      <tbody></tbody>
+    </table>
+  </section>
+
+  <!-- 资产明细汇总 -->
+  <section class="card">
+    <h2>家庭资产明细 <button class="mini" id="btnExportDetail">导出 Excel</button></h2>
+    <table id="assetDetailTable">
+      <thead></thead>
+      <tbody></tbody>
+    </table>
+  </section>
+
+</main>
+
+<script src="/common.js"></script>
+<script src="/xlsx.js"></script>
+<script src="/summary.js"></script>
+</body>
+</html>

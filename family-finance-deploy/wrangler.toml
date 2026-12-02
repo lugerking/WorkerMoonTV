@@ -1,0 +1,22 @@
+name = "family-finance"
+main = "index.js"
+compatibility_date = "2026-09-01"
+
+# Cloudflare Workers Assets 静态资源（与线上一致：所有请求先进 Worker，再由 ASSETS 绑定回源）
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "family-finance-db"
+database_id = "d7bbd7cb-e342-42ee-b115-7a407adced13"
+
+[[kv_namespaces]]
+binding = "KV"
+id = "03fa28e991de40c1926ca2e5c427ce27"
+
+[dev]
+ip = "0.0.0.0"
+port = 8787

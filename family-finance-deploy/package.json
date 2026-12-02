@@ -1,0 +1,12 @@
+{
+  "name": "family-finance-selfhost",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "wrangler dev --config wrangler.toml --ip 0.0.0.0 --port 8787",
+    "seed": "wrangler d1 execute DB --local --config wrangler.toml --file=family-finance-db.sql -y"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}

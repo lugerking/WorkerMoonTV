@@ -6,13 +6,15 @@ set -euo pipefail
 APP_DIR="/opt/family-finance"
 NODE_PREFIX="/usr/local"
 
-echo "==> 1. 检查/安装 Node.js (>=18)"
-if ! command -v node >/dev/null 2>&1 || [ "$(node -v | sed 's/v\([0-9]*\).*/\1/')" -lt 18 ]; then
-  echo "    安装 Node.js 20 LTS (npmmirror)"
-  curl -fsSL https://registry.npmmirror.com/-/binary/node/v20.18.1/node-v20.18.1-linux-x64.tar.xz -o /tmp/node.tar.xz
+echo "==> 1. 检查/安装 Node.js (>=22.12)"
+NODE_MAJOR=$(node -v 2>/dev/null | sed 's/v\([0-9]*\)\.\([0-9]*\).*/\1\.\2/' || echo 0)
+if ! command -v node >/dev/null 2>&1 || awk -v a="$NODE_MAJOR" 'BEGIN{exit !(a<22.12)}'; then
+  echo "    安装 Node.js 22 LTS (npmmirror)"
+  curl -fsSL https://registry.npmmirror.com/-/binary/node/v22.20.0/node-v22.20.0-linux-x64.tar.xz -o /tmp/node.tar.xz
   mkdir -p "$NODE_PREFIX"
   tar -xJf /tmp/node.tar.xz -C "$NODE_PREFIX" --strip-components=1
   rm -f /tmp/node.tar.xz
+  hash -r
 fi
 echo "    node=$(node -v) npm=$(npm -v)"
 

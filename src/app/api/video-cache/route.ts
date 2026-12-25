@@ -1,15 +1,19 @@
 import { NextResponse } from 'next/server';
 
 import {
+  decodeRewrittenRefs,
   episodeHash,
   fetchUpstream,
   fromBase64Url,
   getVideoCacheBucket,
   isPlaylistUrl,
+  MAX_SEGMENT_BYTES,
   parseSafeUrl,
   playlistKey,
+  rememberPlaylistSegments,
   rewritePlaylist,
   runInBackground,
+  scheduleSegmentPrefetch,
   segmentKey,
   FILTER_ALGO_VERSION,
 } from '@/lib/video-cache';
@@ -35,7 +39,10 @@ function corsHeaders(contentType: string): Headers {
  *
  * 播放列表：仅顶级列表参与缓存（命中直接返回，否则回源改写后写入，体积极小）；
  *   多码率 master 的子列表每次实时回源改写，不落盘（否则会与顶级列表争用同一缓存键）。
- * 分片：命中缓存直接返回；未缓存则原样回源透传（不落盘，避免被动占用存储）。
+ *   子列表改写时记录分片顺序索引，供播放中并行预取。
+ * 分片：命中缓存直接返回；未缓存则整块缓冲后落盘并返回（超大对象流式透传不落盘），
+ *   同时后台并行预取后续若干分片——上游 CDN 对单连接限速（实测 31KB/s < 码率），
+ *   并行多连接可叠加吞吐消除卡顿。
  */
 export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
@@ -75,6 +82,10 @@ export async function GET(request: Request) {
       const stale = meta.ver !== String(FILTER_ALGO_VERSION);
       if (cached && !stale) {
         const text = await cached.text();
+        // 从改写文本还原上游分片地址，重建预取索引（进程重启后索引为空）
+        if (epParam) {
+          rememberPlaylistSegments(epHash, decodeRewrittenRefs(text));
+        }
         runInBackground(
           bucket.put(key, text, {
             customMetadata: {
@@ -99,7 +110,11 @@ export async function GET(request: Request) {
       if (!res.ok) {
         return NextResponse.json({ error: res.statusText }, { status: res.status });
       }
-      const { text } = rewritePlaylist(await res.text(), targetUrl, epHash);
+      const { text, refs } = rewritePlaylist(await res.text(), targetUrl, epHash);
+      // 记录分片顺序索引，供该集播放时的并行预取
+      if (epParam) {
+        rememberPlaylistSegments(epHash, refs);
+      }
       if (bucket && isTopLevel) {
         await bucket.put(playlistKey(epHash), text, {
           customMetadata: {
@@ -134,6 +149,8 @@ export async function GET(request: Request) {
     try {
       const obj = await bucket.get(await segmentKey(epParam, targetUrl));
       if (obj) {
+        // 命中缓存也继续预取后续分片（预热相邻分片）
+        scheduleSegmentPrefetch(bucket, epParam, targetUrl);
         const bytes = await obj.arrayBuffer();
         const ct = obj.customMetadata?.ct || 'video/mp2t';
         return new Response(bytes, { status: 200, headers: corsHeaders(ct) });
@@ -158,6 +175,26 @@ export async function GET(request: Request) {
         { error: `对象过大(${Math.round(declared / 1048576)}MB)，超过转发上限` },
         { status: 413 }
       );
+    }
+
+    // 与当前分片下载并行：预取后续分片（各自独立连接，绕开上游单连接限速）
+    if (bucket && epParam) {
+      scheduleSegmentPrefetch(bucket, epParam, targetUrl);
+    }
+
+    // 常规分片：整块缓冲后落盘，之后播放/seek 直接命中磁盘，不再回源慢 CDN
+    if (bucket && epParam && declared > 0 && declared <= MAX_SEGMENT_BYTES) {
+      const buf = await res.arrayBuffer();
+      if (buf.byteLength > 0) {
+        runInBackground(
+          bucket
+            .put(await segmentKey(epParam, targetUrl), buf, {
+              customMetadata: { src: targetUrl.slice(0, 512), ct },
+            })
+            .catch(() => undefined)
+        );
+      }
+      return new Response(buf, { status: 200, headers: corsHeaders(ct) });
     }
 
     // 流式转发：视频体量可能远大于 Worker 内存，整块 arrayBuffer 缓冲会 OOM，故逐块读取转发。

@@ -16,7 +16,7 @@ export const CACHE_BATCH_SIZE = 10;
 /** 单次批量删除的对象数 */
 const DELETE_BATCH_SIZE = 40;
 /** 单个分片写入缓存的体积上限（32MB），超过则不缓存，避免 Worker 内存溢出 */
-const MAX_SEGMENT_BYTES = 32 * 1024 * 1024;
+export const MAX_SEGMENT_BYTES = 32 * 1024 * 1024;
 
 export interface R2ObjectLike {
   arrayBuffer(): Promise<ArrayBuffer>;
@@ -668,4 +668,106 @@ export async function evictVideoCache(limitBytes: number): Promise<EvictResult> 
   }
   if (result.afterBytes > limitBytes) result.incomplete = true;
   return result;
+}
+
+/* ---------------- 播放中并行预取 ---------------- */
+
+/**
+ * 每个分片请求后并行预取的后续分片数。
+ * 上游 CDN 普遍对单连接限速（实测 fengbao14 仅约 31KB/s，低于视频码率），
+ * 每个分片走独立连接并行拉取可把吞吐叠加到码率以上，消除未缓存集的卡顿。
+ */
+export const PREFETCH_AHEAD = 5;
+
+const PLAYLIST_INDEX_MAX = 64;
+const PREFETCH_DISK_LIMIT_BYTES = 3 * 1024 * 1024 * 1024;
+
+/** epHash → 该集分片的绝对地址（按播放列表顺序） */
+const playlistIndex = new Map<string, string[]>();
+const inflightPrefetch = new Set<string>();
+let prefetchWrites = 0;
+
+/** 记录某集的分片顺序（播放列表改写时调用；过滤掉子播放列表引用） */
+export function rememberPlaylistSegments(epHash: string, refs: string[]): void {
+  const segments = refs.filter((r) => !isPlaylistUrl(r));
+  if (!epHash || segments.length === 0) return;
+  if (playlistIndex.size >= PLAYLIST_INDEX_MAX && !playlistIndex.has(epHash)) {
+    const oldest = playlistIndex.keys().next().value;
+    if (oldest !== undefined) playlistIndex.delete(oldest);
+  }
+  playlistIndex.set(epHash, segments);
+}
+
+/** 返回当前分片之后的待预取窗口 */
+export function getNextSegmentUrls(
+  epHash: string,
+  currentUrl: string,
+  count: number = PREFETCH_AHEAD
+): string[] {
+  const segments = playlistIndex.get(epHash);
+  if (!segments) return [];
+  const idx = segments.indexOf(currentUrl);
+  if (idx === -1) return [];
+  return segments.slice(idx + 1, idx + 1 + count);
+}
+
+/** 从已改写的播放列表文本还原上游分片地址（缓存命中路径拿不到原始 refs 时用） */
+export function decodeRewrittenRefs(text: string): string[] {
+  const urls: string[] = [];
+  const re = /\/api\/video-cache\?u=([A-Za-z0-9_-]+)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    try {
+      urls.push(fromBase64Url(m[1]));
+    } catch {
+      // 忽略无法解码的片段
+    }
+  }
+  return urls;
+}
+
+/**
+ * 后台并行预取当前分片之后的若干分片并落盘。
+ * 幂等：已缓存（head 命中）或在途的自动跳过；失败静默，主播放路径回源兜底。
+ */
+export function scheduleSegmentPrefetch(
+  bucket: R2BucketLike,
+  epHash: string,
+  currentUrl: string
+): void {
+  for (const url of getNextSegmentUrls(epHash, currentUrl)) {
+    const tag = `${epHash}:${url}`;
+    if (inflightPrefetch.has(tag)) continue;
+    inflightPrefetch.add(tag);
+    runInBackground(
+      (async () => {
+        try {
+          const key = await segmentKey(epHash, url);
+          if (await bucket.head(key)) return;
+          const target = parseSafeUrl(url);
+          if (!target) return;
+          const res = await fetchUpstream(target);
+          if (!res.ok || !res.body) return;
+          const declared = Number(res.headers.get('content-length') || 0);
+          if (declared > MAX_SEGMENT_BYTES) return;
+          const buf = await res.arrayBuffer();
+          if (!buf || buf.byteLength === 0 || buf.byteLength > MAX_SEGMENT_BYTES) return;
+          await bucket.put(key, buf, {
+            customMetadata: {
+              src: url.slice(0, 512),
+              ct: res.headers.get('content-type') || 'video/mp2t',
+            },
+          });
+          // 低频触发容量淘汰，防止磁盘被长尾剧集写满
+          if (++prefetchWrites % 25 === 0) {
+            await evictVideoCache(PREFETCH_DISK_LIMIT_BYTES);
+          }
+        } catch {
+          // 预取失败不影响播放
+        } finally {
+          inflightPrefetch.delete(tag);
+        }
+      })()
+    );
+  }
 }

@@ -114,6 +114,11 @@ export async function GET(request: Request) {
       // 记录分片顺序索引，供该集播放时的并行预取
       if (epParam) {
         rememberPlaylistSegments(epHash, refs);
+        // 起播预热：立即并行预取开头几个分片，消除首个冷分片的 5-8 秒等待
+        if (bucket) {
+          const anchor = refs.find((r) => !isPlaylistUrl(r));
+          if (anchor) scheduleSegmentPrefetch(bucket, epHash, anchor);
+        }
       }
       if (bucket && isTopLevel) {
         await bucket.put(playlistKey(epHash), text, {

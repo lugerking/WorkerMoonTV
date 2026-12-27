@@ -50,4 +50,5 @@ sitemap-*.xml
 # generated files
 src/lib/runtime.ts
 public/manifest.json
-public/worker-*.js
+public/worker-*.jsmoontv-migrate.tgz
+moontv-migrate-install.sh

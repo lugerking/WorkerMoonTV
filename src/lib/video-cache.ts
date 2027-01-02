@@ -40,6 +40,8 @@ export interface R2BucketLike {
 
 import { getLocalDiskBucket } from './r2-local';
 import { filterM3u8Ads } from './m3u8-filter';
+import { getVideoRuntime } from './video-cache-runtime';
+import { DEFAULT_VIDEO_CACHE_LIMIT_GB, getConfig } from './config';
 
 function getCloudflareContext(): any {
   try {
@@ -161,6 +163,15 @@ export function playlistKey(epHash: string): string {
 
 export async function segmentKey(epHash: string, segmentUrl: string): Promise<string> {
   return `v/${epHash}/s/${await sha256Hex(segmentUrl)}`;
+}
+
+/**
+ * 子播放列表（多码率 master 引用的媒体列表）缓存键。
+ * 改写文本内嵌了所属集的 epHash，因此键只需按子列表地址区分；
+ * 键内含过滤算法版本，算法升级自动失效。
+ */
+export async function subPlaylistKey(subUrl: string): Promise<string> {
+  return `v/sub/${FILTER_ALGO_VERSION}/${await sha256Hex(subUrl)}`;
 }
 
 /* ---------------- m3u8 改写 ---------------- */
@@ -521,9 +532,9 @@ export interface EpisodeEntry {
   epTotal: number;
 }
 
-/** 列出所有已缓存的集（读各集播放列表元数据） */
-export async function listEpisodes(): Promise<EpisodeEntry[]> {
-  const bucket = getVideoCacheBucket();
+/** 列出所有已缓存的集（读各集播放列表元数据）；可注入 bucket 供淘汰/测试复用 */
+export async function listEpisodes(bucketArg?: R2BucketLike): Promise<EpisodeEntry[]> {
+  const bucket = bucketArg ?? getVideoCacheBucket();
   if (!bucket) return [];
 
   const prefixes: string[] = [];
@@ -623,7 +634,11 @@ export async function deleteEpisode(
   const bucket = getVideoCacheBucket();
   if (!bucket) return { deleted: 0, complete: false };
   const epHash = await episodeHash(episodeUrl);
-  return deleteEpisodeByHash(bucket, epHash);
+  const result = await deleteEpisodeByHash(bucket, epHash);
+  if (result.complete) {
+    await getVideoRuntime().resetSize(epHash).catch(() => undefined);
+  }
+  return result;
 }
 
 export interface EvictResult {
@@ -637,8 +652,20 @@ export interface EvictResult {
 /**
  * 容量上限淘汰：按「最近访问时间」升序整集删除，直到总占用低于上限。
  * limitBytes <= 0 表示不限制。
+ *
+ * 相比旧版的两点修正：
+ * - 保护活跃集：正在播放的集（运行时层 active 标记）不淘汰，避免边看边被清；
+ * - 容量账本取 max(播放列表元数据, 运行时账本)：实时缓存写入的旧版不计入
+ *   playlist 元数据，导致总占用被低估、淘汰不触发。
  */
-export async function evictVideoCache(limitBytes: number): Promise<EvictResult> {
+export async function evictVideoCache(
+  limitBytes: number,
+  opts?: {
+    bucket?: R2BucketLike;
+    isActive?: (epHash: string) => Promise<boolean>;
+    getSize?: (epHash: string) => Promise<number>;
+  }
+): Promise<EvictResult> {
   const empty: EvictResult = {
     limitBytes,
     beforeBytes: 0,
@@ -646,23 +673,44 @@ export async function evictVideoCache(limitBytes: number): Promise<EvictResult> 
     removedEpisodes: 0,
     incomplete: false,
   };
-  const bucket = getVideoCacheBucket();
+  const bucket = opts?.bucket ?? getVideoCacheBucket();
   if (!bucket || limitBytes <= 0) return empty;
 
-  const entries = await listEpisodes();
+  const runtime = getVideoRuntime();
+  const isActive = opts?.isActive ?? ((h: string) => runtime.isActive(h));
+  const getSize = opts?.getSize ?? ((h: string) => runtime.getSize(h));
+
+  const entries = await listEpisodes(bucket);
+  // 容量账本相加：元数据记录「缓存本集」批量写入，运行时账本记录实时播放/预取写入，
+  // 两者跟踪不相交的分片集合，相加才完整；取大会低估占用导致磁盘写满
+  for (const entry of entries) {
+    try {
+      const runtimeSize = await getSize(entry.epHash);
+      if (runtimeSize > 0) entry.bytes += runtimeSize;
+    } catch {
+      // ignore
+    }
+  }
   const beforeBytes = entries.reduce((sum, e) => sum + e.bytes, 0);
   const result: EvictResult = { ...empty, beforeBytes, afterBytes: beforeBytes };
   if (beforeBytes <= limitBytes) return result;
 
-  // 最久未访问的先淘汰
+  // 最久未访问的先淘汰；正在播放的集跳过
   const ordered = [...entries].sort((a, b) => a.lastAccess - b.lastAccess);
   for (const entry of ordered) {
     if (result.afterBytes <= limitBytes) break;
+    try {
+      if (await isActive(entry.epHash)) continue;
+    } catch {
+      // ignore
+    }
     const { complete } = await deleteEpisodeByHash(bucket, entry.epHash);
     if (!complete) {
       result.incomplete = true;
       break;
     }
+    // 清零运行时账本，避免已删集的残留字节导致新写入被过早淘汰
+    await runtime.resetSize(entry.epHash).catch(() => undefined);
     result.afterBytes -= entry.bytes;
     result.removedEpisodes += 1;
   }
@@ -670,19 +718,44 @@ export async function evictVideoCache(limitBytes: number): Promise<EvictResult> 
   return result;
 }
 
-/* ---------------- 播放中并行预取 ---------------- */
+/* ---------------- 播放中并行预取（重设计） ---------------- */
 
 /**
- * 每个分片请求后并行预取的后续分片数。
- * 上游 CDN 普遍对单连接限速（实测 fengbao14 仅约 31KB/s，低于视频码率），
- * 每个分片走独立连接并行拉取可把吞吐叠加到码率以上，消除未缓存集的卡顿。
+ * 自适应并行预取。
+ *
+ * 旧版问题：预取窗口固定 5、索引仅存内存（重启即丢）、失败静默不可见、
+ * 淘汰依据的容量/最近访问与真实播放脱节。
+ * 新版：
+ * - 索引双写（进程内存 L1 + Redis L2），重启后自动从 Redis 恢复；
+ * - 预取窗口按上游 CDN 实测速度自适应：快源少取（省带宽），慢源多取
+ *   （单连接限速时以连接数叠加吞吐）；
+ * - 命中/未命中/预取成功失败全部计入运行时统计，管理端可见；
+ * - 播放路径持续标记「活跃集」，容量淘汰时跳过正在观看的内容；
+ * - 实时缓存写入同步累计运行时容量账本，淘汰依据不再失真。
  */
+
+/** 基础预取窗口（快源） */
 export const PREFETCH_AHEAD = 5;
+/** 慢源最大预取窗口 */
+export const PREFETCH_MAX_WINDOW = 12;
 
+/** 进程内索引上限（L1，完整索引在 Redis） */
 const PLAYLIST_INDEX_MAX = 64;
-const PREFETCH_DISK_LIMIT_BYTES = 3 * 1024 * 1024 * 1024;
+/** 预取写入累计到该值触发一次容量检查（用配置上限，不再硬编码） */
+const EVICT_CHECK_EVERY = 40;
 
-/** epHash → 该集分片的绝对地址（按播放列表顺序） */
+/** 依据上游速度（KB/ms）计算预取窗口；null 表示尚无测速数据 */
+export function prefetchWindowForSpeed(kbPerMs: number | null | undefined): number {
+  if (kbPerMs == null) return PREFETCH_AHEAD;
+  // 500KB/s 以上视为快源
+  if (kbPerMs >= 0.5) return 4;
+  // 100KB/s 以上中等
+  if (kbPerMs >= 0.1) return 8;
+  // 慢源（实测 fengbao14 单连接约 31KB/s）：靠并行连接数叠加吞吐
+  return PREFETCH_MAX_WINDOW;
+}
+
+/** epHash → 该集分片的绝对地址（按播放列表顺序），内存 L1 */
 const playlistIndex = new Map<string, string[]>();
 const inflightPrefetch = new Set<string>();
 let prefetchWrites = 0;
@@ -696,9 +769,31 @@ export function rememberPlaylistSegments(epHash: string, refs: string[]): void {
     if (oldest !== undefined) playlistIndex.delete(oldest);
   }
   playlistIndex.set(epHash, segments);
+  // 双写 L2：重启/跨进程可恢复（尽力而为）
+  runInBackground(
+    getVideoRuntime()
+      .saveIndex(epHash, segments)
+      .catch(() => undefined)
+  );
 }
 
-/** 返回当前分片之后的待预取窗口 */
+/** 内存 L1 优先，未命中回源运行时层（Redis/内存） */
+async function resolveIndex(epHash: string): Promise<string[]> {
+  const cached = playlistIndex.get(epHash);
+  if (cached) return cached;
+  try {
+    const loaded = await getVideoRuntime().loadIndex(epHash);
+    if (loaded && loaded.length > 0) {
+      playlistIndex.set(epHash, loaded);
+      return loaded;
+    }
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
+/** 返回当前分片之后的待预取窗口（同步，内存 L1） */
 export function getNextSegmentUrls(
   epHash: string,
   currentUrl: string,
@@ -726,28 +821,77 @@ export function decodeRewrittenRefs(text: string): string[] {
   return urls;
 }
 
+/* ---- 播放路径埋点（route 调用；全部尽力而为） ---- */
+
+/** 分片命中缓存：计数 + 活跃标记 */
+export async function noteSegmentHit(epHash: string): Promise<void> {
+  const runtime = getVideoRuntime();
+  await Promise.allSettled([runtime.incrStat('hit'), runtime.markActive(epHash)]);
+}
+
+/** 分片回源（未命中）：计数 + 活跃标记 */
+export async function noteSegmentMiss(epHash: string): Promise<void> {
+  const runtime = getVideoRuntime();
+  await Promise.allSettled([runtime.incrStat('miss'), runtime.markActive(epHash)]);
+}
+
+/** 播放列表访问：活跃标记（保护正在看的集不被淘汰） */
+export async function notePlaylistAccess(epHash: string): Promise<void> {
+  await getVideoRuntime().markActive(epHash).catch(() => undefined);
+}
+
+/** 当前分片实时落盘：累计运行时容量账本（淘汰依据不再失真） */
+export async function noteSegmentCached(epHash: string, bytes: number): Promise<void> {
+  await getVideoRuntime()
+    .addSize(epHash, bytes)
+    .catch(() => undefined);
+}
+
 /**
- * 后台并行预取当前分片之后的若干分片并落盘。
- * 幂等：已缓存（head 命中）或在途的自动跳过；失败静默，主播放路径回源兜底。
+ * 后台并行预取当前分片之后的若干分片并落盘（async：需解析持久索引与自适应窗口）。
+ * 幂等：已缓存（head 命中）或在途的自动跳过；失败计入统计。
  */
-export function scheduleSegmentPrefetch(
+export async function scheduleSegmentPrefetch(
   bucket: R2BucketLike,
   epHash: string,
   currentUrl: string
-): void {
-  for (const url of getNextSegmentUrls(epHash, currentUrl)) {
+): Promise<void> {
+  const runtime = getVideoRuntime();
+  const segments = await resolveIndex(epHash);
+  const idx = segments.indexOf(currentUrl);
+  if (idx === -1) return;
+
+  // 自适应窗口：按该分片所属 host 的实测速度决定预取数量
+  let host = '';
+  try {
+    host = new URL(currentUrl).hostname.toLowerCase();
+  } catch {
+    return;
+  }
+  const speed = await runtime.getHostSpeed(host).catch(() => null);
+  const window = prefetchWindowForSpeed(speed);
+  const targets = segments.slice(idx + 1, idx + 1 + window);
+
+  for (const url of targets) {
     const tag = `${epHash}:${url}`;
     if (inflightPrefetch.has(tag)) continue;
     inflightPrefetch.add(tag);
     runInBackground(
       (async () => {
+        const started = Date.now();
         try {
           const key = await segmentKey(epHash, url);
-          if (await bucket.head(key)) return;
+          if (await bucket.head(key)) {
+            await runtime.incrStat('prefetch_skip');
+            return;
+          }
           const target = parseSafeUrl(url);
           if (!target) return;
           const res = await fetchUpstream(target);
-          if (!res.ok || !res.body) return;
+          if (!res.ok || !res.body) {
+            await runtime.incrStat('prefetch_fail');
+            return;
+          }
           const declared = Number(res.headers.get('content-length') || 0);
           if (declared > MAX_SEGMENT_BYTES) return;
           const buf = await res.arrayBuffer();
@@ -758,16 +902,39 @@ export function scheduleSegmentPrefetch(
               ct: res.headers.get('content-type') || 'video/mp2t',
             },
           });
-          // 低频触发容量淘汰，防止磁盘被长尾剧集写满
-          if (++prefetchWrites % 25 === 0) {
-            await evictVideoCache(PREFETCH_DISK_LIMIT_BYTES);
+          // 测速（EMA）+ 容量账本 + 活跃标记
+          const elapsedMs = Math.max(1, Date.now() - started);
+          await Promise.allSettled([
+            runtime.recordHostSpeed(host, buf.byteLength / 1024 / elapsedMs),
+            runtime.addSize(epHash, buf.byteLength),
+            runtime.incrStat('prefetch_ok'),
+            runtime.markActive(epHash),
+          ]);
+          // 周期性容量检查：用管理配置的上限（0 = 不限制）
+          if (++prefetchWrites % EVICT_CHECK_EVERY === 0) {
+            const limitGB = await readVideoCacheLimitGB();
+            if (limitGB > 0) {
+              await evictVideoCache(limitGB * 1024 * 1024 * 1024);
+            }
           }
         } catch {
-          // 预取失败不影响播放
+          await runtime.incrStat('prefetch_fail').catch(() => undefined);
         } finally {
           inflightPrefetch.delete(tag);
         }
       })()
     );
+  }
+}
+
+/** 读取管理配置中的缓存容量上限（GB）；失败回退默认值 */
+export async function readVideoCacheLimitGB(): Promise<number> {
+  try {
+    const config = await getConfig();
+    const configured = Number(config?.SiteConfig?.VideoCacheLimitGB);
+    return Number.isFinite(configured) ? configured : DEFAULT_VIDEO_CACHE_LIMIT_GB;
+  } catch (err) {
+    console.error('[video-cache] 读取缓存上限失败，使用默认值:', err);
+    return DEFAULT_VIDEO_CACHE_LIMIT_GB;
   }
 }

@@ -8,6 +8,10 @@ import {
   getVideoCacheBucket,
   isPlaylistUrl,
   MAX_SEGMENT_BYTES,
+  notePlaylistAccess,
+  noteSegmentCached,
+  noteSegmentHit,
+  noteSegmentMiss,
   parseSafeUrl,
   playlistKey,
   rememberPlaylistSegments,
@@ -15,6 +19,7 @@ import {
   runInBackground,
   scheduleSegmentPrefetch,
   segmentKey,
+  subPlaylistKey,
   FILTER_ALGO_VERSION,
 } from '@/lib/video-cache';
 
@@ -38,8 +43,8 @@ function corsHeaders(contentType: string): Headers {
  * - ep: 所属集的哈希（改写后的播放列表会带上；缺省时按自身地址计算）
  *
  * 播放列表：仅顶级列表参与缓存（命中直接返回，否则回源改写后写入，体积极小）；
- *   多码率 master 的子列表每次实时回源改写，不落盘（否则会与顶级列表争用同一缓存键）。
- *   子列表改写时记录分片顺序索引，供播放中并行预取。
+ *   多码率 master 的子列表按「子列表地址」独立缓存（键含过滤版本，6 小时过期），
+ *   命中后跳过上游往返；改写时记录分片顺序索引（内存 L1 + Redis L2 持久），供并行预取。
  * 分片：命中缓存直接返回；未缓存则整块缓冲后落盘并返回（超大对象流式透传不落盘），
  *   同时后台并行预取后续若干分片——上游 CDN 对单连接限速（实测 31KB/s < 码率），
  *   并行多连接可叠加吞吐消除卡顿。
@@ -69,9 +74,9 @@ export async function GET(request: Request) {
   /* ---------- 播放列表（含 master 的子列表） ---------- */
   if (isPlaylistUrl(targetUrl)) {
     const epHash = epParam && epParam.length > 0 ? epParam : await episodeHash(targetUrl);
-    // 仅顶级播放列表（无 ep 参数）参与缓存；子播放列表若共用键会导致内容互相覆盖，
-    // 因此子列表每次实时回源改写，不落盘。
     const isTopLevel = !epParam;
+    // 活跃集标记：正在切换/加载的集同样受容量淘汰保护
+    notePlaylistAccess(epHash);
 
     if (bucket && isTopLevel) {
       const key = playlistKey(epHash);
@@ -83,9 +88,7 @@ export async function GET(request: Request) {
       if (cached && !stale) {
         const text = await cached.text();
         // 从改写文本还原上游分片地址，重建预取索引（进程重启后索引为空）
-        if (epParam) {
-          rememberPlaylistSegments(epHash, decodeRewrittenRefs(text));
-        }
+        rememberPlaylistSegments(epHash, decodeRewrittenRefs(text));
         runInBackground(
           bucket.put(key, text, {
             customMetadata: {
@@ -102,6 +105,29 @@ export async function GET(request: Request) {
           status: 200,
           headers: corsHeaders('application/vnd.apple.mpegurl'),
         });
+      }
+    }
+
+    // 子播放列表（多码率 master 的媒体列表）：按地址独立缓存，起播少一次上游往返。
+    // 键含过滤算法版本（升级自动失效）；6 小时后过期，避免上游分片列表变更后被钉住。
+    if (bucket && !isTopLevel) {
+      const subKey = await subPlaylistKey(targetUrl);
+      try {
+        const sub = await bucket.get(subKey);
+        const subMeta = sub?.customMetadata ?? {};
+        const fresh =
+          subMeta.ver === String(FILTER_ALGO_VERSION) &&
+          Date.now() - Number(subMeta.ts ?? 0) < 6 * 3600 * 1000;
+        if (sub && fresh) {
+          const text = await sub.text();
+          rememberPlaylistSegments(epHash, decodeRewrittenRefs(text));
+          return new Response(text, {
+            status: 200,
+            headers: corsHeaders('application/vnd.apple.mpegurl'),
+          });
+        }
+      } catch {
+        // 读取失败则正常回源
       }
     }
 
@@ -132,6 +158,21 @@ export async function GET(request: Request) {
           },
         });
       }
+      // 子播放列表改写结果落盘（小文件，命中后跳过上游往返）
+      if (bucket && !isTopLevel && epParam) {
+        const subKey = await subPlaylistKey(targetUrl);
+        runInBackground(
+          bucket
+            .put(subKey, text, {
+              customMetadata: {
+                ver: String(FILTER_ALGO_VERSION),
+                ts: String(Date.now()),
+                src: targetUrl.slice(0, 512),
+              },
+            })
+            .catch(() => undefined)
+        );
+      }
       const headers = corsHeaders('application/vnd.apple.mpegurl');
       // 带 ep 参数的请求承诺「每次实时回源过滤」，必须禁止 HTTP 缓存：否则播放器
       // 会把旧算法改写的列表按 max-age=31536000 钉在本地，过滤算法升级后永远
@@ -154,7 +195,8 @@ export async function GET(request: Request) {
     try {
       const obj = await bucket.get(await segmentKey(epParam, targetUrl));
       if (obj) {
-        // 命中缓存也继续预取后续分片（预热相邻分片）
+        // 命中缓存：计数/活跃标记，并继续预取后续分片（预热相邻分片）
+        noteSegmentHit(epParam);
         scheduleSegmentPrefetch(bucket, epParam, targetUrl);
         const bytes = await obj.arrayBuffer();
         const ct = obj.customMetadata?.ct || 'video/mp2t';
@@ -182,6 +224,10 @@ export async function GET(request: Request) {
       );
     }
 
+    if (epParam) {
+      noteSegmentMiss(epParam);
+    }
+
     // 与当前分片下载并行：预取后续分片（各自独立连接，绕开上游单连接限速）
     if (bucket && epParam) {
       scheduleSegmentPrefetch(bucket, epParam, targetUrl);
@@ -191,6 +237,7 @@ export async function GET(request: Request) {
     if (bucket && epParam && declared > 0 && declared <= MAX_SEGMENT_BYTES) {
       const buf = await res.arrayBuffer();
       if (buf.byteLength > 0) {
+        noteSegmentCached(epParam, buf.byteLength);
         runInBackground(
           bucket
             .put(await segmentKey(epParam, targetUrl), buf, {

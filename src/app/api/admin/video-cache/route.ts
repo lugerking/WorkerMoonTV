@@ -5,6 +5,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getAuthInfoFromCookie } from '@/lib/auth';
 import { DEFAULT_VIDEO_CACHE_LIMIT_GB, getConfig } from '@/lib/config';
 import { isAdmin } from '@/lib/users';
+import { getRuntimeSnapshot } from '@/lib/video-cache-runtime';
 import {
   cacheSegmentBatch,
   deleteEpisode,
@@ -71,13 +72,14 @@ export async function GET(request: NextRequest) {
       });
     }
 
-    const [stats, episodes, limitGB] = await Promise.all([
+    const [stats, episodes, limitGB, runtimeInfo] = await Promise.all([
       getVideoCacheStats(),
       listEpisodes(),
       readLimitGB(),
+      getRuntimeSnapshot().catch(() => null),
     ]);
     return NextResponse.json(
-      { ...stats, limitGB, episodes },
+      { ...stats, limitGB, episodes, runtime: runtimeInfo },
       { headers: { 'Cache-Control': 'no-store' } }
     );
   } catch (error) {

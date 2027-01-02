@@ -9,6 +9,7 @@ import { getRuntimeSnapshot } from '@/lib/video-cache-runtime';
 import {
   cacheSegmentBatch,
   deleteEpisode,
+  deleteEpisodeHash,
   evictVideoCache,
   fromBase64Url,
   getEpisodeStatus,
@@ -131,7 +132,10 @@ export async function POST(request: NextRequest) {
       for (const u of urls) {
         if (typeof u !== 'string' || !u) continue;
         try {
-          const r = await deleteEpisode(u);
+          // 「hash:」前缀条目为无播放地址的残留目录，直接按集哈希清理
+          const r = u.startsWith('hash:')
+            ? await deleteEpisodeHash(u.slice(5))
+            : await deleteEpisode(u);
           deleted++;
           if (!r.complete) incomplete++;
         } catch (err) {

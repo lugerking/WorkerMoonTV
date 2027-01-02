@@ -550,6 +550,8 @@ export interface EpisodeEntry {
   epIndex: number;
   /** 该影片总集数（0 表示未知） */
   epTotal: number;
+  /** 无播放列表的残留目录（旧版本数据/删除中断），仅可整体清理 */
+  orphan?: boolean;
 }
 
 /** 列出所有已缓存的集（读各集播放列表元数据）；可注入 bucket 供淘汰/测试复用 */
@@ -595,12 +597,17 @@ export async function listEpisodes(bucketArg?: R2BucketLike): Promise<EpisodeEnt
   } while (cursor);
 
   const entries: EpisodeEntry[] = [];
+  // 孤儿目录（无播放列表的残留数据）：同样列出，供统计口径一致与 UI 一键清理
+  const orphanHashes: string[] = [];
   for (const prefix of prefixes) {
     const epHash = prefix.replace(/^v\//, '').replace(/\/$/, '');
     if (!epHash) continue;
     try {
       const pl = await bucket.get(playlistKey(epHash));
-      if (!pl) continue;
+      if (!pl) {
+        orphanHashes.push(epHash);
+        continue;
+      }
       const meta = pl.customMetadata ?? {};
       entries.push({
         epHash,
@@ -616,6 +623,29 @@ export async function listEpisodes(bucketArg?: R2BucketLike): Promise<EpisodeEnt
       });
     } catch (err) {
       console.error('[video-cache] 读取集信息失败:', epHash, err);
+    }
+  }
+  // 孤儿条目：无 src/播放列表，字节取运行时账本（含磁盘对账值）
+  if (orphanHashes.length > 0) {
+    try {
+      const sizes = await getVideoRuntime().getAllSizes();
+      for (const epHash of orphanHashes) {
+        entries.push({
+          epHash,
+          src: '',
+          title: '',
+          bytes: sizes[epHash] || 0,
+          count: 0,
+          lastAccess: 0,
+          source: '',
+          vid: '',
+          epIndex: -1,
+          epTotal: 0,
+          orphan: true,
+        });
+      }
+    } catch {
+      // 账本不可用时跳过孤儿条目
     }
   }
   // 合并运行时账本：账本反映磁盘真实占用（实时/预取/批量写入 + 对账），
@@ -651,8 +681,12 @@ export async function getVideoCacheStats(): Promise<VideoCacheStats> {
     for (const [hash, size] of Object.entries(sizes)) {
       if (!(size > 0)) continue;
       const entry = byHash.get(hash);
-      if (entry) entry.bytes += size;
-      else runtimeOnly += size;
+      if (entry) {
+        // 孤儿条目的 bytes 已取账本值，不再叠加；正常集两者不相交（元数据 vs 账本）相加
+        if (!entry.orphan) entry.bytes += size;
+      } else {
+        runtimeOnly += size;
+      }
     }
   } catch {
     // ignore
@@ -705,6 +739,21 @@ export async function deleteEpisode(
   const bucket = getVideoCacheBucket();
   if (!bucket) return { deleted: 0, complete: false };
   const epHash = await episodeHash(episodeUrl);
+  const result = await deleteEpisodeByHash(bucket, epHash);
+  if (result.complete) {
+    await getVideoRuntime().resetSize(epHash).catch(() => undefined);
+  }
+  return result;
+}
+
+/** 按集哈希删除（孤儿残留目录没有播放地址，只能按哈希清理） */
+export async function deleteEpisodeHash(
+  epHash: string,
+  bucketArg?: R2BucketLike
+): Promise<{ deleted: number; complete: boolean }> {
+  const bucket = bucketArg ?? getVideoCacheBucket();
+  if (!bucket) return { deleted: 0, complete: false };
+  if (!/^[0-9a-f]{64}$/.test(epHash)) return { deleted: 0, complete: false };
   const result = await deleteEpisodeByHash(bucket, epHash);
   if (result.complete) {
     await getVideoRuntime().resetSize(epHash).catch(() => undefined);

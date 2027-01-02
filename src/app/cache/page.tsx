@@ -20,6 +20,8 @@ interface CachedEpisode {
   vid: string;
   epIndex: number;
   epTotal: number;
+  /** 无播放列表的残留目录，只能按集哈希整体清理 */
+  orphan?: boolean;
 }
 
 interface Stats {
@@ -35,7 +37,8 @@ interface Group {
   source: string;
   vid: string;
   epTotal: number;
-  cached: Map<number, CachedEpisode>;
+  /** 以 epHash 为键（旧数据缺 epIndex，按集号聚合会互相覆盖） */
+  cached: Map<string, CachedEpisode>;
   bytes: number;
   lastAccess: number;
 }
@@ -92,21 +95,26 @@ function CachePageClient() {
     if (isAdmin) loadStats();
   }, [isAdmin, loadStats]);
 
-  // 按影片聚合（归属信息缺失的旧数据按标题聚合）
+  // 按影片聚合（归属信息缺失的旧数据按标题聚合；无播放列表的残留数据单独成组）
   const groups = useMemo<Group[]>(() => {
     const map = new Map<string, Group>();
     for (const ep of stats?.episodes ?? []) {
-      const key =
-        ep.source && ep.vid ? `${ep.source}+${ep.vid}` : `title:${ep.title}`;
+      const key = ep.orphan
+        ? 'orphan'
+        : ep.source && ep.vid
+          ? `${ep.source}+${ep.vid}`
+          : `title:${ep.title}`;
       let g = map.get(key);
       if (!g) {
         g = {
           key,
-          title: ep.title || '未知影片',
+          title: ep.orphan
+            ? '残留数据（无播放列表）'
+            : ep.title || '未知影片',
           source: ep.source,
           vid: ep.vid,
           epTotal: ep.epTotal || 0,
-          cached: new Map<number, CachedEpisode>(),
+          cached: new Map<string, CachedEpisode>(),
           bytes: 0,
           lastAccess: 0,
         };
@@ -115,9 +123,7 @@ function CachePageClient() {
       g.bytes += ep.bytes;
       g.lastAccess = Math.max(g.lastAccess, ep.lastAccess);
       if (ep.epTotal > g.epTotal) g.epTotal = ep.epTotal;
-      // 同一集可能有重复条目，取较大的
-      const prev = g.cached.get(ep.epIndex);
-      if (!prev || ep.bytes > prev.bytes) g.cached.set(ep.epIndex, ep);
+      g.cached.set(ep.epHash, ep);
     }
     return Array.from(map.values()).sort((a, b) => b.lastAccess - a.lastAccess);
   }, [stats]);
@@ -279,9 +285,13 @@ function CachePageClient() {
     }
   };
 
+  // 可删除目标集合：正常集为其播放地址，残留目录为「hash:」前缀的集哈希
   const cachedUrlSet = useMemo(() => {
     const s = new Set<string>();
-    for (const ep of stats?.episodes ?? []) if (ep.src) s.add(ep.src);
+    for (const ep of stats?.episodes ?? []) {
+      if (ep.src) s.add(ep.src);
+      else if (ep.orphan) s.add(`hash:${ep.epHash}`);
+    }
     return s;
   }, [stats]);
 
@@ -294,6 +304,7 @@ function CachePageClient() {
       } else {
         for (const ep of Array.from(g.cached.values())) {
           if (ep.src) urls.push(ep.src);
+          else if (ep.orphan) urls.push(`hash:${ep.epHash}`);
         }
       }
     }
@@ -412,9 +423,11 @@ function CachePageClient() {
                         <button
                           onClick={async (e) => {
                             e.stopPropagation();
-                            const urls = Array.from(g.cached.values())
-                              .map((ep) => ep.src)
-                              .filter(Boolean);
+                            // 正常集按播放地址删除；无播放地址的残留目录按集哈希删除
+                            const urls = Array.from(g.cached.values()).map(
+                              (ep) =>
+                                ep.src || `hash:${ep.epHash}`
+                            );
                             if (urls.length === 0) return;
                             const confirm = await Swal.fire({
                               icon: 'warning',
@@ -463,51 +476,64 @@ function CachePageClient() {
                           </div>
                         ) : list && list.length > 0 ? (
                           <div className='grid grid-cols-3 sm:grid-cols-5 md:grid-cols-8 gap-2'>
-                            {list.map((url, idx) => {
-                              const isCached = g.cached.has(idx);
-                              const isSel = url ? selected.has(url) : false;
-                              return (
-                                <button
-                                  key={`${g.key}-${idx}`}
-                                  disabled={!url || busy}
-                                  onClick={() => url && toggleSelect(url)}
-                                  className={`px-2 py-1.5 text-xs rounded border transition-colors ${
-                                    isCached
-                                      ? 'border-green-500/50 bg-green-500/10 text-green-700 dark:text-green-400'
-                                      : 'border-gray-200 dark:border-gray-700 text-gray-600 dark:text-gray-400'
-                                  } ${isSel ? 'ring-2 ring-blue-500' : ''} ${
-                                    !url ? 'opacity-40' : ''
-                                  }`}
-                                  title={
-                                    isCached
-                                      ? `已缓存 ${formatBytes(
-                                          g.cached.get(idx)?.bytes || 0
-                                        )}`
-                                      : '未缓存'
-                                  }
-                                >
-                                  第{idx + 1}集
-                                </button>
-                              );
-                            })}
+                            {(() => {
+                              const bySrc = new Map<string, CachedEpisode>();
+                              for (const ep of Array.from(g.cached.values())) {
+                                if (ep.src) bySrc.set(ep.src, ep);
+                              }
+                              return list.map((url, idx) => {
+                                const entry = url ? bySrc.get(url) : undefined;
+                                const isSel = url ? selected.has(url) : false;
+                                return (
+                                  <button
+                                    key={`${g.key}-${idx}`}
+                                    disabled={!url || busy}
+                                    onClick={() => url && toggleSelect(url)}
+                                    className={`px-2 py-1.5 text-xs rounded border transition-colors ${
+                                      entry
+                                        ? 'border-green-500/50 bg-green-500/10 text-green-700 dark:text-green-400'
+                                        : 'border-gray-200 dark:border-gray-700 text-gray-600 dark:text-gray-400'
+                                    } ${isSel ? 'ring-2 ring-blue-500' : ''} ${
+                                      !url ? 'opacity-40' : ''
+                                    }`}
+                                    title={
+                                      entry
+                                        ? `已缓存 ${formatBytes(entry.bytes)}`
+                                        : '未缓存'
+                                    }
+                                  >
+                                    第{idx + 1}集
+                                  </button>
+                                );
+                              });
+                            })()}
                           </div>
                         ) : (
                           <div className='grid grid-cols-3 sm:grid-cols-5 md:grid-cols-8 gap-2'>
-                            {Array.from(g.cached.entries())
-                              .sort((a, b) => a[0] - b[0])
-                              .map(([idx, ep]) => {
-                                const isSel = ep.src ? selected.has(ep.src) : false;
+                            {Array.from(g.cached.values())
+                              .sort((a, b) => a.epIndex - b.epIndex)
+                              .map((ep) => {
+                                const target = ep.src || `hash:${ep.epHash}`;
+                                const isSel = selected.has(target);
                                 return (
                                   <button
-                                    key={`${g.key}-c-${idx}`}
-                                    disabled={!ep.src || busy}
-                                    onClick={() => ep.src && toggleSelect(ep.src)}
+                                    key={`${g.key}-${ep.epHash}`}
+                                    disabled={busy}
+                                    onClick={() => toggleSelect(target)}
                                     className={`px-2 py-1.5 text-xs rounded border border-green-500/50 bg-green-500/10 text-green-700 dark:text-green-400 ${
                                       isSel ? 'ring-2 ring-blue-500' : ''
                                     }`}
-                                    title={`已缓存 ${formatBytes(ep.bytes)}`}
+                                    title={
+                                      ep.orphan
+                                        ? '残留数据（无播放列表），按哈希清理'
+                                        : `已缓存 ${formatBytes(ep.bytes)}`
+                                    }
                                   >
-                                    {idx >= 0 ? `第${idx + 1}集` : '已缓存'}
+                                    {ep.orphan
+                                      ? '残留'
+                                      : ep.epIndex >= 0
+                                        ? `第${ep.epIndex + 1}集`
+                                        : '已缓存'}
                                   </button>
                                 );
                               })}

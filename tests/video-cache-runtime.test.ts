@@ -2,8 +2,10 @@ import { describe, expect, it } from 'vitest';
 
 import {
   decodeRewrittenRefs,
+  deleteEpisodeHash,
   evictVideoCache,
   getNextSegmentUrls,
+  listEpisodes,
   prefetchWindowForSpeed,
   rememberPlaylistSegments,
   type R2BucketLike,
@@ -98,7 +100,10 @@ interface FakeObj {
   customMetadata?: Record<string, string>;
 }
 
-function makeFakeBucket(episodes: Array<{ epHash: string; bytes: number; lastAccess: number }>) {
+function makeFakeBucket(
+  episodes: Array<{ epHash: string; bytes: number; lastAccess: number }>,
+  orphanHashes: string[] = []
+) {
   const store = new Map<string, FakeObj>();
   for (const ep of episodes) {
     store.set(`v/${ep.epHash}/playlist.m3u8`, {
@@ -109,6 +114,10 @@ function makeFakeBucket(episodes: Array<{ epHash: string; bytes: number; lastAcc
         lastAccess: String(ep.lastAccess),
       },
     });
+  }
+  // 孤儿目录：只有分片文件、没有播放列表（旧版本残留）
+  for (const h of orphanHashes) {
+    store.set(`v/${h}/s/seg1`, { text: async () => 'seg' });
   }
   const bucket: R2BucketLike & { deleted: string[] } = {
     deleted: [],
@@ -208,6 +217,50 @@ describe('容量淘汰（保护活跃集 + 运行时容量账本）', () => {
     expect(result.removedEpisodes).toBe(0);
     expect(result.afterBytes).toBe(1000);
     expect(result.incomplete).toBe(true);
+    expect(bucket.deleted.length).toBe(0);
+  });
+});
+
+describe('孤儿残留目录（无播放列表）', () => {
+  it('listEpisodes 列出孤儿条目，字节取运行时账本', async () => {
+    const store = getVideoRuntime();
+    const orphanHash = 'b'.repeat(64);
+    await store.setSize(orphanHash, 500);
+    const bucket = makeFakeBucket(
+      [{ epHash: 'a', bytes: 100, lastAccess: 100 }],
+      [orphanHash]
+    );
+
+    const entries = await listEpisodes(bucket);
+    const orphan = entries.find((e) => e.epHash === orphanHash);
+    expect(orphan).toBeDefined();
+    expect(orphan!.orphan).toBe(true);
+    expect(orphan!.bytes).toBe(500);
+    expect(orphan!.src).toBe('');
+    // 正常条目不受影响
+    const normal = entries.find((e) => e.epHash === 'a');
+    expect(normal!.orphan).toBeUndefined();
+  });
+
+  it('deleteEpisodeHash 清理残留目录并重置账本', async () => {
+    const store = getVideoRuntime();
+    const orphanHash = 'c'.repeat(64);
+    await store.setSize(orphanHash, 500);
+    const bucket = makeFakeBucket([], [orphanHash]);
+
+    const result = await deleteEpisodeHash(orphanHash, bucket);
+    expect(result.complete).toBe(true);
+    expect(bucket.deleted.some((k) => k.startsWith(`v/${orphanHash}/`))).toBe(
+      true
+    );
+    expect(await store.getSize(orphanHash)).toBe(0);
+  });
+
+  it('deleteEpisodeHash 拒绝非法哈希', async () => {
+    const bucket = makeFakeBucket([], ['not-a-hash']);
+    const result = await deleteEpisodeHash('not-a-hash', bucket);
+    expect(result.deleted).toBe(0);
+    expect(result.complete).toBe(false);
     expect(bucket.deleted.length).toBe(0);
   });
 });

@@ -20,6 +20,19 @@
 const INDEX_TTL_SECONDS = 7 * 24 * 3600; // 分片索引保留 7 天
 const ACTIVE_TTL_SECONDS = 600; // 播放会话 10 分钟滚动续期
 
+/** 自动缓存队列任务（服务重启后可恢复） */
+export interface AutoQueueJob {
+  epHash: string;
+  url: string;
+  title?: string;
+  extra?: {
+    source?: string;
+    vid?: string;
+    epIndex?: number;
+    epTotal?: number;
+  };
+}
+
 export interface VideoRuntimeStore {
   /** 记录某集的分片顺序（覆盖写） */
   saveIndex(epHash: string, segments: string[]): Promise<void>;
@@ -44,6 +57,11 @@ export interface VideoRuntimeStore {
   /** 上游测速（KB/ms 的 EMA） */
   recordHostSpeed(host: string, kbPerMs: number): Promise<void>;
   getHostSpeed(host: string): Promise<number | null>;
+  /** 自动缓存队列持久化（重启恢复） */
+  saveAutoQueue(jobs: AutoQueueJob[]): Promise<void>;
+  loadAutoQueue(): Promise<AutoQueueJob[] | null>;
+  saveCancelledHashes(hashes: string[]): Promise<void>;
+  loadCancelledHashes(): Promise<string[]>;
   /** 后端类型（'redis' | 'memory'） */
   readonly backend: 'redis' | 'memory';
 }
@@ -62,6 +80,8 @@ class MemoryRuntimeStore implements VideoRuntimeStore {
   private sizes = new Map<string, number>();
   private stats = new Map<string, number>();
   private hosts = new Map<string, number>();
+  private autoQueue: AutoQueueJob[] | null = null;
+  private cancelled: string[] = [];
 
   private sweepExpired() {
     const now = Date.now();
@@ -127,6 +147,22 @@ class MemoryRuntimeStore implements VideoRuntimeStore {
 
   async getHostSpeed(host: string): Promise<number | null> {
     return this.hosts.get(host) ?? null;
+  }
+
+  async saveAutoQueue(jobs: AutoQueueJob[]): Promise<void> {
+    this.autoQueue = jobs;
+  }
+
+  async loadAutoQueue(): Promise<AutoQueueJob[] | null> {
+    return this.autoQueue;
+  }
+
+  async saveCancelledHashes(hashes: string[]): Promise<void> {
+    this.cancelled = hashes;
+  }
+
+  async loadCancelledHashes(): Promise<string[]> {
+    return this.cancelled;
   }
 }
 
@@ -208,6 +244,44 @@ class RedisRuntimeStore implements VideoRuntimeStore {
   async getHostSpeed(host: string): Promise<number | null> {
     const v = Number((await this.client.hGet('vc:hosts', host)) ?? 0);
     return v > 0 ? v : null;
+  }
+
+  async saveAutoQueue(jobs: AutoQueueJob[]): Promise<void> {
+    if (jobs.length === 0) {
+      await this.client.del('vc:autoq');
+      return;
+    }
+    await this.client.set('vc:autoq', JSON.stringify(jobs), { EX: 7 * 24 * 3600 });
+  }
+
+  async loadAutoQueue(): Promise<AutoQueueJob[] | null> {
+    const raw = await this.client.get('vc:autoq');
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async saveCancelledHashes(hashes: string[]): Promise<void> {
+    if (hashes.length === 0) {
+      await this.client.del('vc:cancel');
+      return;
+    }
+    await this.client.set('vc:cancel', JSON.stringify(hashes), { EX: 24 * 3600 });
+  }
+
+  async loadCancelledHashes(): Promise<string[]> {
+    const raw = await this.client.get('vc:cancel');
+    if (!raw) return [];
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
   }
 }
 

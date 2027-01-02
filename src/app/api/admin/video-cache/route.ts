@@ -11,11 +11,21 @@ import {
   deleteEpisode,
   deleteEpisodeHash,
   evictVideoCache,
+  fetchUpstream,
   fromBase64Url,
   getEpisodeStatus,
+  getVideoCacheBucket,
   getVideoCacheStats,
   listEpisodes,
+  mapWithConcurrency,
+  parseSafeUrl,
+  playlistKey,
+  purgeDeadSegments,
+  rememberPlaylistSegments,
+  rewritePlaylist,
+  FILTER_ALGO_VERSION,
 } from '@/lib/video-cache';
+import { getVideoRuntime } from '@/lib/video-cache-runtime';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -154,6 +164,74 @@ export async function POST(request: NextRequest) {
       const result = await evictVideoCache(limitGB * 1024 * 1024 * 1024);
       return NextResponse.json(
         { ok: true, ...result },
+        { headers: { 'Cache-Control': 'no-store' } }
+      );
+    }
+
+    // 重建分片索引与播放列表：强制回源上游最新列表，覆盖被污染的缓存播放列表与 idx，
+    // 剔除历史混入的失效/垃圾条目（上游已 404 的旧分片等）
+    if (action === 'rebuildIndex') {
+      const bucket = getVideoCacheBucket();
+      if (!bucket) {
+        return NextResponse.json({ error: 'VIDEO_CACHE 未绑定' }, { status: 400 });
+      }
+      const entries = await listEpisodes();
+      let rebuilt = 0;
+      let cleaned = 0;
+      let failed = 0;
+      await mapWithConcurrency(
+        entries.filter((e) => !e.orphan && e.src && e.bytes > 0),
+        3,
+        async (entry) => {
+          try {
+            const target = parseSafeUrl(entry.src);
+            if (!target) return;
+            // 强制回源：不用缓存播放列表（可能已被污染），以上游当前列表为准；
+            // 不可达源快速失败（20s 超时），避免单个坏源拖垮整体
+            const res = await fetchUpstream(target, undefined, 20_000);
+            if (!res.ok) {
+              failed++;
+              return;
+            }
+            const cleanText = await purgeDeadSegments(await res.text(), entry.src);
+            const { text, refs } = rewritePlaylist(cleanText, entry.src, entry.epHash);
+            if (refs.length === 0) return;
+            await bucket.put(playlistKey(entry.epHash), text, {
+              customMetadata: {
+                src: entry.src.slice(0, 512),
+                title: entry.title,
+                count: '0',
+                lastAccess: String(Date.now()),
+                bytes: String(entry.bytes),
+                source: entry.source,
+                vid: entry.vid,
+                epIndex: String(entry.epIndex),
+                epTotal: String(entry.epTotal),
+                ver: String(FILTER_ALGO_VERSION),
+              },
+            });
+            // rememberPlaylistSegments 过滤子列表并双写内存 L1 + Redis L2
+            rememberPlaylistSegments(entry.epHash, refs);
+            rebuilt++;
+          } catch (err) {
+            console.error('[video-cache] 重建索引失败:', entry.epHash, err);
+            failed++;
+          }
+        }
+      );
+      // 残留目录没有播放列表，其索引必然是污染数据，直接清空
+      for (const entry of entries) {
+        if (entry.orphan) {
+          try {
+            await getVideoRuntime().saveIndex(entry.epHash, []);
+            cleaned++;
+          } catch {
+            // ignore
+          }
+        }
+      }
+      return NextResponse.json(
+        { ok: true, rebuilt, cleaned, failed },
         { headers: { 'Cache-Control': 'no-store' } }
       );
     }

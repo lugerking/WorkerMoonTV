@@ -6,6 +6,7 @@ import {
   evictVideoCache,
   getNextSegmentUrls,
   listEpisodes,
+  mapWithConcurrency,
   prefetchWindowForSpeed,
   rememberPlaylistSegments,
   type R2BucketLike,
@@ -262,5 +263,36 @@ describe('孤儿残留目录（无播放列表）', () => {
     expect(result.deleted).toBe(0);
     expect(result.complete).toBe(false);
     expect(bucket.deleted.length).toBe(0);
+  });
+});
+
+describe('自动缓存队列持久化', () => {
+  it('队列与取消标记往返', async () => {
+    const store = getVideoRuntime();
+    const jobs = [
+      {
+        epHash: 'job1',
+        url: 'https://cdn/1.m3u8',
+        title: '剧A',
+        extra: { source: 'src1', vid: 'v1', epIndex: 0, epTotal: 10 },
+      },
+      { epHash: 'job2', url: 'https://cdn/2.m3u8' },
+    ];
+    await store.saveAutoQueue(jobs);
+    expect(await store.loadAutoQueue()).toEqual(jobs);
+
+    await store.saveCancelledHashes(['h1', 'h2']);
+    expect(await store.loadCancelledHashes()).toEqual(['h1', 'h2']);
+
+    await store.saveAutoQueue([]);
+    expect(await store.loadAutoQueue()).toEqual([]);
+    await store.saveCancelledHashes([]);
+    expect(await store.loadCancelledHashes()).toEqual([]);
+  });
+
+  it('mapWithConcurrency 保持结果顺序', async () => {
+    const items = [1, 2, 3, 4, 5, 6, 7];
+    const results = await mapWithConcurrency(items, 3, async (n) => n * 10);
+    expect(results).toEqual(items.map((n) => n * 10));
   });
 });

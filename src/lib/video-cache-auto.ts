@@ -42,7 +42,7 @@ export async function isAutoCacheEnabled(): Promise<boolean> {
   }
 }
 
-/* ---------------- 整集缓存队列（全局串行，去重） ---------------- */
+/* ---------------- 整集缓存队列（全局串行，去重，重启可恢复） ---------------- */
 
 interface AutoJob {
   epHash: string;
@@ -56,6 +56,56 @@ const queue: AutoJob[] = [];
 const queuedHashes = new Set<string>();
 const cancelledHashes = new Set<string>();
 let draining = false;
+
+/** 队列/取消集合变化后同步到运行时层（尽力而为，不阻塞主流程） */
+function persistQueue(): void {
+  const jobs = queue.map((j) => ({
+    epHash: j.epHash,
+    url: j.url,
+    title: j.title,
+    extra: j.extra,
+  }));
+  void getVideoRuntime()
+    .saveAutoQueue(jobs)
+    .catch(() => undefined);
+}
+
+function persistCancelled(): void {
+  void getVideoRuntime()
+    .saveCancelledHashes(Array.from(cancelledHashes))
+    .catch(() => undefined);
+}
+
+/**
+ * 服务启动/首次使用时恢复持久化队列与取消标记（合并式：不清空本次已入队任务）。
+ * instrumentation 在进程启动时调用；播放请求路径也会惰性触发。
+ */
+export function ensureQueueRestored(): Promise<void> {
+  return restoredPromise ??= (async () => {
+    try {
+      const runtime = getVideoRuntime();
+      const [jobs, cancelled] = await Promise.all([
+        runtime.loadAutoQueue(),
+        runtime.loadCancelledHashes(),
+      ]);
+      if (jobs) {
+        for (const job of jobs) {
+          if (!job?.epHash || !job?.url || queuedHashes.has(job.epHash)) continue;
+          queue.push(job);
+          queuedHashes.add(job.epHash);
+        }
+      }
+      if (cancelled) {
+        for (const h of cancelled) cancelledHashes.add(h);
+      }
+    } catch {
+      // 恢复失败不影响新任务
+    }
+    // 恢复出的遗留任务继续跑
+    drainQueue();
+  })();
+}
+let restoredPromise: Promise<void> | null = null;
 
 /** 单集整缓存：解析一次播放列表，逐批循环（已缓存分片 head 跳过） */
 async function ensureEpisodeCached(job: AutoJob): Promise<void> {
@@ -88,6 +138,7 @@ function drainQueue() {
     try {
       while (queue.length > 0) {
         const job = queue.shift()!;
+        persistQueue();
         try {
           await ensureEpisodeCached(job);
         } catch (err) {
@@ -98,6 +149,7 @@ function drainQueue() {
       }
     } finally {
       draining = false;
+      persistQueue();
     }
   })();
 }
@@ -111,12 +163,13 @@ export function scheduleAutoCacheJobs(
   const valid = urls.filter(
     (u): u is string => typeof u === 'string' && u.length > 0 && !!parseSafeUrl(u)
   );
-  // 异步算哈希并入队（避免同步阻塞请求路径）
+  // 异步算哈希并入队（避免同步阻塞请求路径）；先恢复持久化队列避免与遗留任务冲突
   void (async () => {
+    await ensureQueueRestored();
     for (const url of valid) {
       const epHash = await episodeHash(url);
       // 新的播放意图覆盖旧的取消标记（该集被看完删除后再次观看可重新缓存）
-      cancelledHashes.delete(epHash);
+      if (cancelledHashes.delete(epHash)) persistCancelled();
       if (queuedHashes.has(epHash)) continue;
       const job: AutoJob = { epHash, url, title, extra };
       queue.push(job);
@@ -127,6 +180,7 @@ export function scheduleAutoCacheJobs(
         queuedHashes.delete(dropped.epHash);
       }
     }
+    persistQueue();
     drainQueue();
   })();
   return { queued: valid };
@@ -138,14 +192,18 @@ export async function deleteFinishedEpisode(
 ): Promise<{ ok: boolean; skipped?: string }> {
   const target = parseSafeUrl(finishedUrl);
   if (!target) return { ok: false, skipped: 'invalid' };
+  await ensureQueueRestored();
   const epHash = await episodeHash(finishedUrl);
   // 先取消该集的排队/执行中任务，再删除，避免「删掉又被任务重写」的竞态
   cancelledHashes.add(epHash);
+  persistCancelled();
+  const before = queue.length;
   for (let i = queue.length - 1; i >= 0; i--) {
     if (queue[i].epHash === epHash) {
       queue.splice(i, 1);
     }
   }
+  if (queue.length !== before) persistQueue();
   try {
     if (await getVideoRuntime().isActive(epHash)) {
       return { ok: false, skipped: 'active' };

@@ -3,6 +3,7 @@ import { NextResponse } from 'next/server';
 import {
   decodeRewrittenRefs,
   episodeHash,
+  fetchSegmentBuffer,
   fetchUpstream,
   fromBase64Url,
   getVideoCacheBucket,
@@ -14,6 +15,7 @@ import {
   noteSegmentMiss,
   parseSafeUrl,
   playlistKey,
+  purgeDeadSegments,
   rememberPlaylistSegments,
   rewritePlaylist,
   runInBackground,
@@ -136,7 +138,8 @@ export async function GET(request: Request) {
       if (!res.ok) {
         return NextResponse.json({ error: res.statusText }, { status: res.status });
       }
-      const { text, refs } = rewritePlaylist(await res.text(), targetUrl, epHash);
+      const cleaned = await purgeDeadSegments(await res.text(), targetUrl);
+      const { text, refs } = rewritePlaylist(cleaned, targetUrl, epHash);
       // 记录分片顺序索引，供该集播放时的并行预取
       if (epParam) {
         rememberPlaylistSegments(epHash, refs);
@@ -208,22 +211,6 @@ export async function GET(request: Request) {
   }
 
   try {
-    const res = await fetchUpstream(target);
-    if (!res.ok) {
-      return NextResponse.json({ error: res.statusText }, { status: res.status });
-    }
-    const ct = res.headers.get('content-type') || 'video/mp2t';
-
-    // 超大对象直接拒绝：Worker 内存/单次请求能力有限，强行转发会失败且拖慢实例
-    // （真实 HLS 的 EXT-X-MAP 初始化段通常只有几 KB，不会命中该分支）
-    const declared = Number(res.headers.get('content-length') || 0);
-    if (declared > MAX_STREAM_BYTES) {
-      return NextResponse.json(
-        { error: `对象过大(${Math.round(declared / 1048576)}MB)，超过转发上限` },
-        { status: 413 }
-      );
-    }
-
     if (epParam) {
       noteSegmentMiss(epParam);
     }
@@ -233,47 +220,88 @@ export async function GET(request: Request) {
       scheduleSegmentPrefetch(bucket, epParam, targetUrl);
     }
 
-    // 常规分片：整块缓冲后落盘，之后播放/seek 直接命中磁盘，不再回源慢 CDN
-    if (bucket && epParam && declared > 0 && declared <= MAX_SEGMENT_BYTES) {
+    const fallbackStream = async (): Promise<Response> => {
+      const res = await fetchUpstream(target);
+      if (!res.ok) {
+        return NextResponse.json({ error: res.statusText }, { status: res.status });
+      }
+      const ct = res.headers.get('content-type') || 'video/mp2t';
+
+      // 超大对象直接拒绝：Worker 内存/单次请求能力有限，强行转发会失败且拖慢实例
+      // （真实 HLS 的 EXT-X-MAP 初始化段通常只有几 KB，不会命中该分支）
+      const declared = Number(res.headers.get('content-length') || 0);
+      if (declared > MAX_STREAM_BYTES) {
+        return NextResponse.json(
+          { error: `对象过大(${Math.round(declared / 1048576)}MB)，超过转发上限` },
+          { status: 413 }
+        );
+      }
+
+      // 常规分片：整块缓冲后落盘，之后播放/seek 直接命中磁盘，不再回源慢 CDN
+      if (bucket && epParam && declared > 0 && declared <= MAX_SEGMENT_BYTES) {
+        const buf = await res.arrayBuffer();
+        if (buf.byteLength > 0) {
+          noteSegmentCached(epParam, buf.byteLength);
+          runInBackground(
+            bucket
+              .put(await segmentKey(epParam, targetUrl), buf, {
+                customMetadata: { src: targetUrl.slice(0, 512), ct },
+              })
+              .catch(() => undefined)
+          );
+        }
+        return new Response(buf, { status: 200, headers: corsHeaders(ct) });
+      }
+
+      // 流式转发：视频体量可能远大于 Worker 内存，整块 arrayBuffer 缓冲会 OOM，故逐块读取转发。
+      if (res.body) {
+        const reader = res.body.getReader();
+        const stream = new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            try {
+              const { done, value } = await reader.read();
+              if (done) {
+                controller.close();
+                return;
+              }
+              controller.enqueue(value);
+            } catch (err) {
+              controller.error(err);
+            }
+          },
+          cancel(reason) {
+            return reader.cancel(reason);
+          },
+        });
+        return new Response(stream, { status: 200, headers: corsHeaders(ct) });
+      }
+
       const buf = await res.arrayBuffer();
-      if (buf.byteLength > 0) {
-        noteSegmentCached(epParam, buf.byteLength);
+      return new Response(buf, { status: 200, headers: corsHeaders(ct) });
+    };
+
+    // 优先并行分段下载（多 Range 连接叠加吞吐，绕开上游单连接限速）；
+    // 不支持 Range / 未知大小 / 超大对象时回退单连接路径
+    if (bucket && epParam) {
+      const fetched = await fetchSegmentBuffer(target);
+      if (fetched && fetched.buf.byteLength > 0) {
+        const key = await segmentKey(epParam, targetUrl);
+        noteSegmentCached(epParam, fetched.buf.byteLength);
         runInBackground(
           bucket
-            .put(await segmentKey(epParam, targetUrl), buf, {
-              customMetadata: { src: targetUrl.slice(0, 512), ct },
+            .put(key, fetched.buf, {
+              customMetadata: { src: targetUrl.slice(0, 512), ct: fetched.contentType },
             })
             .catch(() => undefined)
         );
+        return new Response(fetched.buf, {
+          status: 200,
+          headers: corsHeaders(fetched.contentType),
+        });
       }
-      return new Response(buf, { status: 200, headers: corsHeaders(ct) });
     }
 
-    // 流式转发：视频体量可能远大于 Worker 内存，整块 arrayBuffer 缓冲会 OOM，故逐块读取转发。
-    if (res.body) {
-      const reader = res.body.getReader();
-      const stream = new ReadableStream<Uint8Array>({
-        async pull(controller) {
-          try {
-            const { done, value } = await reader.read();
-            if (done) {
-              controller.close();
-              return;
-            }
-            controller.enqueue(value);
-          } catch (err) {
-            controller.error(err);
-          }
-        },
-        cancel(reason) {
-          return reader.cancel(reason);
-        },
-      });
-      return new Response(stream, { status: 200, headers: corsHeaders(ct) });
-    }
-
-    const buf = await res.arrayBuffer();
-    return new Response(buf, { status: 200, headers: corsHeaders(ct) });
+    return await fallbackStream();
   } catch (err) {
     console.error('[video-cache] 分片回源失败:', err);
     return NextResponse.json({ error: 'Error fetching segment' }, { status: 500 });

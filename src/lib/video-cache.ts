@@ -87,7 +87,7 @@ export function runInBackground(promise: Promise<unknown>) {
  * 变更 URL 才能让旧客户端绕过旧缓存拿到新算法的过滤结果。
  * 修改 m3u8-filter 的过滤规则时必须递增此版本。
  */
-export const FILTER_ALGO_VERSION = 2;
+export const FILTER_ALGO_VERSION = 3;
 
 export function toBase64Url(input: string): string {
   return Buffer.from(input, 'utf-8').toString('base64url');
@@ -138,7 +138,11 @@ export function parseSafeUrl(raw: string): URL | null {
   return target;
 }
 
-export async function fetchUpstream(target: URL): Promise<Response> {
+export async function fetchUpstream(
+  target: URL,
+  extraHeaders?: Record<string, string>,
+  timeoutMs?: number
+): Promise<Response> {
   const host = target.hostname.toLowerCase();
   const referer = host.includes('douban') ? 'https://movie.douban.com/' : `${target.origin}/`;
   return fetch(target.toString(), {
@@ -147,8 +151,206 @@ export async function fetchUpstream(target: URL): Promise<Response> {
       'User-Agent':
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36',
       Accept: '*/*',
+      ...extraHeaders,
     },
+    // 管理操作/探测等需要快速失败的场景传入超时；播放路径不限制
+    ...(timeoutMs ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
   });
+}
+
+/** 有限并发的 map（保护上游：多连接叠加吞吐但不打爆） */
+export async function mapWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  fn: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  const results: R[] = new Array(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (true) {
+      const i = next++;
+      if (i >= items.length) return;
+      results[i] = await fn(items[i], i);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+/**
+ * 单分片并行下载：上游 CDN 对单连接限速，用多条 Range 连接叠加吞吐；
+ * 上游不支持 Range / 未知大小 / 小分片时回退单连接整取。
+ * 返回 null 表示该资源不适合并行路径（调用方回退到原有单连接流式逻辑）。
+ */
+export async function fetchSegmentBuffer(
+  target: URL,
+  opts?: { connections?: number; chunkThreshold?: number }
+): Promise<{ buf: ArrayBuffer; contentType: string } | null> {
+  const conns = Math.max(2, Math.min(8, opts?.connections ?? 6));
+  const threshold = opts?.chunkThreshold ?? 128 * 1024;
+
+  let probe: Response;
+  try {
+    probe = await fetchUpstream(target, { Range: 'bytes=0-0' }, 10_000);
+  } catch {
+    return null;
+  }
+  if (!probe.ok) return null;
+  const contentRange = probe.headers.get('content-range') || '';
+  const total = Number(contentRange.split('/')[1] || 0);
+  const acceptRanges = (probe.headers.get('accept-ranges') || '').includes('bytes');
+  const contentType = probe.headers.get('content-type') || 'video/mp2t';
+  try {
+    await probe.body?.cancel();
+  } catch {
+    // ignore
+  }
+
+  // 不支持 Range / 未知大小 / 小分片：单连接整取
+  if (!acceptRanges || total <= 0 || total < threshold) return null;
+  if (total > MAX_SEGMENT_BYTES) return null;
+
+  // 均分区间并行拉取；任一失败回退单连接
+  const seg = Math.ceil(total / conns);
+  const ranges: Array<{ start: number; end: number }> = [];
+  for (let i = 0; i < conns; i++) {
+    const start = i * seg;
+    const end = Math.min(total - 1, start + seg - 1);
+    if (start > end) break;
+    ranges.push({ start, end });
+  }
+  try {
+    const parts = await Promise.all(
+      ranges.map(async ({ start, end }) => {
+        const res = await fetchUpstream(target, { Range: `bytes=${start}-${end}` }, 20_000);
+        if (!res.ok || !res.body) throw new Error(`range ${res.status}`);
+        const buf = await res.arrayBuffer();
+        if (buf.byteLength !== end - start + 1) throw new Error('range size mismatch');
+        return buf;
+      })
+    );
+    const joined = new Uint8Array(total);
+    let off = 0;
+    for (const part of parts) {
+      joined.set(new Uint8Array(part), off);
+      off += part.byteLength;
+    }
+    return { buf: joined.buffer, contentType };
+  } catch {
+    return null;
+  }
+}
+
+/* ---------------- 死链目录剔除 ---------------- */
+
+function isSegmentLine(line: string): boolean {
+  const t = line.trim();
+  return t !== '' && !t.startsWith('#');
+}
+
+/** 「源+目录」指纹：分片 URL 去掉文件名后的部分 */
+function deadDirFingerprint(url: string): string {
+  const idx = url.lastIndexOf('/');
+  return idx === -1 ? '' : url.slice(0, idx + 1);
+}
+
+/** 轻量探测分片是否仍存在（Range 0-0）；dead=上游明确 404/403/410 */
+async function probeSegmentAlive(target: URL): Promise<'alive' | 'dead'> {
+  try {
+    const res = await fetchUpstream(target, { Range: 'bytes=0-0' }, 10_000);
+    try {
+      await res.body?.cancel();
+    } catch {
+      // ignore
+    }
+    // 200/206 = 存在；404/403/410 = 明确失效；5xx/其它 = 不确定，保守视为存在
+    if (res.status === 404 || res.status === 403 || res.status === 410) return 'dead';
+    return 'alive';
+  } catch {
+    // 网络失败不确定，保守视为存在
+    return 'alive';
+  }
+}
+
+/**
+ * 死链目录剔除：上游列表有时混入「整目录失效」的分片组（换源残留/广告目录，
+ * 实测 bfzy 某集正片 234 段 + 失效目录 1100 段，全 404）。这些分片播放必卡
+ * （播放器对 404 反复重试）。按目录分组后抽样探测，整目录全 404 则整体剔除。
+ * 全部目录都死时保守返回原文（可能上游整体不可用或拒绝 Range 探测）。
+ */
+export async function purgeDeadSegments(
+  m3u8Text: string,
+  playlistUrl: string
+): Promise<string> {
+  if (!m3u8Text || m3u8Text.includes('#EXT-X-STREAM-INF')) return m3u8Text;
+  const lines = m3u8Text.split(/\r?\n/);
+  const segIdx: number[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const t = lines[i].trim();
+    if (t !== '' && !t.startsWith('#')) segIdx.push(i);
+  }
+  if (segIdx.length < 10) return m3u8Text;
+
+  // 目录分组
+  const groups = new Map<string, number[]>();
+  for (const i of segIdx) {
+    const fp = deadDirFingerprint(lines[i].trim());
+    const arr = groups.get(fp);
+    if (arr) arr.push(i);
+    else groups.set(fp, [i]);
+  }
+  if (groups.size <= 1) return m3u8Text;
+
+  // 每个目录抽样探测（首/中/尾 3 个）；整目录全 dead 才剔除
+  const deadDirs = new Set<string>();
+  await Promise.all(
+    Array.from(groups.entries()).map(async ([fp, indices]) => {
+      const samples = Array.from(
+        new Set<number>([
+          indices[0],
+          indices[Math.floor(indices.length / 2)],
+          indices[indices.length - 1],
+        ])
+      );
+      let deadCount = 0;
+      let probed = 0;
+      for (const idx of samples) {
+        try {
+          const abs = new URL(lines[idx].trim(), playlistUrl).toString();
+          const target = parseSafeUrl(abs);
+          if (!target) return;
+          probed++;
+          if ((await probeSegmentAlive(target)) === 'dead') deadCount++;
+        } catch {
+          return; // 无法解析的行不参与判定
+        }
+      }
+      if (probed > 0 && deadCount === probed) deadDirs.add(fp);
+    })
+  );
+
+  // 全部目录都死：上游可能整体拒绝探测，保守不动
+  if (deadDirs.size === 0 || deadDirs.size === groups.size) return m3u8Text;
+
+  // 删除死目录分片行 + 其上方的伴随标签行（#EXTINF 等）
+  const drop = new Set<number>();
+  for (const i of segIdx) {
+    if (deadDirs.has(deadDirFingerprint(lines[i].trim()))) {
+      drop.add(i);
+      let j = i - 1;
+      while (j >= 0) {
+        const t = lines[j].trim();
+        if (t === '' || isSegmentLine(t) || t.includes('#EXT-X-DISCONTINUITY')) break;
+        drop.add(j);
+        j--;
+      }
+    }
+  }
+  const out = lines.filter((_, i) => !drop.has(i));
+  console.log(
+    `[video-cache] 死链目录剔除: 剔除 ${deadDirs.size} 个目录 / ${drop.size} 行`
+  );
+  return out.join('\n');
 }
 
 /* ---------------- 存储键 ---------------- */
@@ -328,7 +530,9 @@ export async function getOrCreatePlaylist(
   if (!res.ok) throw new Error(`回源播放列表失败: ${res.status}`);
 
   const original = await res.text();
-  const { text, refs } = rewritePlaylist(original, episodeUrl, epHash);
+  // 死链目录剔除后再改写（上游列表可能混入整目录 404 的失效分片）
+  const cleaned = await purgeDeadSegments(original, episodeUrl);
+  const { text, refs } = rewritePlaylist(cleaned, episodeUrl, epHash);
   await bucket.put(key, text, {
     customMetadata: buildPlaylistMetadata(episodeUrl, title ?? '', extra, undefined, '0'),
   });
@@ -436,6 +640,8 @@ export async function cacheSegmentsByList(
   let skipped = 0;
   let bytesAdded = 0;
 
+  // 先过一遍已缓存判断（head 很快），未缓存的分片并行下载（3 分片 × 6 Range 连接）
+  const pending: string[] = [];
   for (const ref of batch) {
     const key = await segmentKey(epHash, ref);
     // 已缓存则跳过（支持断点续传与后续补全）
@@ -444,31 +650,48 @@ export async function cacheSegmentsByList(
       skipped++;
       continue;
     }
-
-    const target = parseSafeUrl(ref);
-    if (!target) continue;
-
-    const res = await fetchUpstream(target);
-    if (!res.ok) continue;
-
-    // 超大对象不缓存（如 EXT-X-MAP 指向的整段 mp4 可达上百 MB），否则 Worker 内存溢出；
-    // 这类资源播放时仍由代理流式透传。
-    const declared = Number(res.headers.get('content-length') || 0);
-    if (declared > MAX_SEGMENT_BYTES) continue;
-
-    const buf = await res.arrayBuffer();
-    if (!buf || buf.byteLength === 0) continue;
-    if (buf.byteLength > MAX_SEGMENT_BYTES) continue;
-
-    await bucket.put(key, buf, {
-      customMetadata: {
-        src: ref.slice(0, 512),
-        ct: res.headers.get('content-type') || 'video/mp2t',
-      },
-    });
-    cachedNow++;
-    bytesAdded += buf.byteLength;
+    pending.push(ref);
   }
+
+  await mapWithConcurrency(pending, 3, async (ref) => {
+    try {
+      const target = parseSafeUrl(ref);
+      if (!target) return;
+
+      const key = await segmentKey(epHash, ref);
+      let buf: ArrayBuffer | null = null;
+      let ct = 'video/mp2t';
+
+      // 并行分段下载优先（多 Range 连接绕开上游单连接限速），失败回退单连接
+      const fetched = await fetchSegmentBuffer(target);
+      if (fetched && fetched.buf.byteLength > 0) {
+        buf = fetched.buf;
+        ct = fetched.contentType;
+      } else {
+        const res = await fetchUpstream(target);
+        if (!res.ok) return;
+        // 超大对象不缓存（如 EXT-X-MAP 指向的整段 mp4 可达上百 MB），否则 Worker 内存溢出；
+        // 这类资源播放时仍由代理流式透传。
+        const declared = Number(res.headers.get('content-length') || 0);
+        if (declared > MAX_SEGMENT_BYTES) return;
+        buf = await res.arrayBuffer();
+        ct = res.headers.get('content-type') || 'video/mp2t';
+      }
+
+      if (!buf || buf.byteLength === 0 || buf.byteLength > MAX_SEGMENT_BYTES) return;
+
+      await bucket.put(key, buf, {
+        customMetadata: {
+          src: ref.slice(0, 512),
+          ct,
+        },
+      });
+      cachedNow++;
+      bytesAdded += buf.byteLength;
+    } catch (err) {
+      console.error('[video-cache] 分片缓存失败:', ref, err);
+    }
+  });
 
   // 更新本集累计字节与归属信息（播放列表很小，重写代价可接受）
   const plKey = playlistKey(epHash);
@@ -999,19 +1222,29 @@ export async function scheduleSegmentPrefetch(
           }
           const target = parseSafeUrl(url);
           if (!target) return;
-          const res = await fetchUpstream(target);
-          if (!res.ok || !res.body) {
-            await runtime.incrStat('prefetch_fail');
-            return;
+          // 并行分段下载优先（多 Range 连接叠加吞吐），失败回退单连接
+          let buf: ArrayBuffer | null = null;
+          let ct = 'video/mp2t';
+          const fetched = await fetchSegmentBuffer(target);
+          if (fetched && fetched.buf.byteLength > 0) {
+            buf = fetched.buf;
+            ct = fetched.contentType;
+          } else {
+            const res = await fetchUpstream(target);
+            if (!res.ok || !res.body) {
+              await runtime.incrStat('prefetch_fail');
+              return;
+            }
+            const declared = Number(res.headers.get('content-length') || 0);
+            if (declared > MAX_SEGMENT_BYTES) return;
+            buf = await res.arrayBuffer();
+            ct = res.headers.get('content-type') || 'video/mp2t';
           }
-          const declared = Number(res.headers.get('content-length') || 0);
-          if (declared > MAX_SEGMENT_BYTES) return;
-          const buf = await res.arrayBuffer();
           if (!buf || buf.byteLength === 0 || buf.byteLength > MAX_SEGMENT_BYTES) return;
           await bucket.put(key, buf, {
             customMetadata: {
               src: url.slice(0, 512),
-              ct: res.headers.get('content-type') || 'video/mp2t',
+              ct,
             },
           });
           // 测速（EMA）+ 容量账本 + 活跃标记

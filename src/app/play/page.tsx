@@ -63,6 +63,9 @@ function PlayPageClient() {
   // 视频缓存（单集，仅管理员）
   const [canManageCache, setCanManageCache] = useState(false);
   const [cacheBusy, setCacheBusy] = useState(false);
+  // 剧集级自动缓存开关（per-user per-show，存浏览器本地；与全站管理开关独立）
+  const [autoCacheSelf, setAutoCacheSelf] = useState(false);
+  const autoCacheSelfRef = useRef(false);
   const [cacheProgress, setCacheProgress] = useState<{
     cached: number;
     total: number;
@@ -1250,6 +1253,7 @@ function PlayPageClient() {
             nextUrl,
             finishedUrl,
             finishedRatio,
+            selfEnabled: autoCacheSelfRef.current,
             title: videoTitle,
             source: currentSource,
             vid: currentId,
@@ -1263,6 +1267,46 @@ function PlayPageClient() {
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentEpisodeIndex, episodeUrl]);
+
+  // 读取本剧的自动缓存开关（浏览器本地记忆）
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(`moontv_auto_cache_${currentSource}_${currentId}`);
+      const value = raw === '1';
+      autoCacheSelfRef.current = value;
+      setAutoCacheSelf(value);
+    } catch {}
+  }, [currentSource, currentId]);
+
+  const handleToggleAutoCache = () => {
+    const next = !autoCacheSelf;
+    autoCacheSelfRef.current = next;
+    setAutoCacheSelf(next);
+    try {
+      localStorage.setItem(`moontv_auto_cache_${currentSource}_${currentId}`, next ? '1' : '0');
+    } catch {}
+    if (next && episodeUrl) {
+      // 开启即上报，立即开始缓存当前集与下一集
+      void (async () => {
+        try {
+          await fetch('/api/video-cache/auto', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              currentUrl: episodeUrl,
+              nextUrl: detailRef.current?.episodes?.[currentEpisodeIndexRef.current + 1],
+              selfEnabled: true,
+              title: videoTitleRef.current,
+              source: currentSourceRef.current,
+              vid: currentIdRef.current,
+              epIndex: currentEpisodeIndexRef.current,
+              epTotal: detailRef.current?.episodes.length,
+            }),
+          });
+        } catch {}
+      })();
+    }
+  };
 
   // 逐批缓存该集分片，直到 done（已缓存的分片会跳过，重复调用即「更新/补全缓存」）
   const handleCacheEpisode = async () => {
@@ -2070,6 +2114,30 @@ function PlayPageClient() {
                 >
                   <FavoriteIcon filled={favorited} />
                 </button>
+
+                {/* 剧集级自动缓存开关：所有登录用户可用，按剧记忆 */}
+                {episodeUrl && (
+                  <label
+                    className='ml-4 flex items-center gap-2 cursor-pointer flex-shrink-0 select-none'
+                    title='开启后自动缓存当前集与下一集，看完（≥90%）的集自动清理'
+                  >
+                    <input
+                      type='checkbox'
+                      checked={autoCacheSelf}
+                      onChange={handleToggleAutoCache}
+                      className='w-4 h-4 accent-green-600 cursor-pointer'
+                    />
+                    <span
+                      className={`text-xs whitespace-nowrap ${
+                        autoCacheSelf
+                          ? 'text-emerald-600 font-medium dark:text-emerald-400'
+                          : 'text-gray-500 dark:text-gray-400'
+                      }`}
+                    >
+                      自动缓存
+                    </span>
+                  </label>
+                )}
 
                 {/* 视频缓存：仅管理员可见可操作 */}
                 {canManageCache && episodeUrl && (

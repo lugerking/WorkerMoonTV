@@ -163,8 +163,10 @@ export async function handleAutoCacheReport(body: any): Promise<{
   queued: string[];
   finished?: string;
 }> {
-  const enabled = await isAutoCacheEnabled();
-  if (!enabled) return { enabled: false, queued: [] };
+  const adminEnabled = await isAutoCacheEnabled();
+  // 剧集级开关：播放页用户自行开启（per-user per-show，存于其浏览器本地）
+  const selfEnabled = body?.selfEnabled === true;
+  if (!adminEnabled && !selfEnabled) return { enabled: false, queued: [] };
 
   const currentUrl = typeof body?.currentUrl === 'string' ? body.currentUrl : '';
   const nextUrl = typeof body?.nextUrl === 'string' ? body.nextUrl : '';

@@ -32,6 +32,10 @@ export interface VideoRuntimeStore {
   /** 容量账本：累计某集实际落盘字节 */
   addSize(epHash: string, bytes: number): Promise<void>;
   getSize(epHash: string): Promise<number>;
+  /** 全部集的容量账本（供统计合并） */
+  getAllSizes(): Promise<Record<string, number>>;
+  /** 直接设置某集账本（磁盘对账用） */
+  setSize(epHash: string, bytes: number): Promise<void>;
   /** 清零某集账本（整集删除时调用） */
   resetSize(epHash: string): Promise<void>;
   /** 统计计数 */
@@ -94,6 +98,14 @@ class MemoryRuntimeStore implements VideoRuntimeStore {
 
   async getSize(epHash: string): Promise<number> {
     return this.sizes.get(epHash) ?? 0;
+  }
+
+  async getAllSizes(): Promise<Record<string, number>> {
+    return Object.fromEntries(this.sizes);
+  }
+
+  async setSize(epHash: string, bytes: number): Promise<void> {
+    this.sizes.set(epHash, bytes);
   }
 
   async resetSize(epHash: string): Promise<void> {
@@ -159,6 +171,17 @@ class RedisRuntimeStore implements VideoRuntimeStore {
 
   async getSize(epHash: string): Promise<number> {
     return Number((await this.client.hGet('vc:size', epHash)) ?? 0);
+  }
+
+  async getAllSizes(): Promise<Record<string, number>> {
+    const raw = (await this.client.hGetAll('vc:size')) ?? {};
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(raw)) out[k] = Number(v) || 0;
+    return out;
+  }
+
+  async setSize(epHash: string, bytes: number): Promise<void> {
+    await this.client.hSet('vc:size', epHash, bytes);
   }
 
   async resetSize(epHash: string): Promise<void> {

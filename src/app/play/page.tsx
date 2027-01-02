@@ -141,6 +141,9 @@ function PlayPageClient() {
   const videoYearRef = useRef(videoYear);
   const detailRef = useRef<SearchResult | null>(detail);
   const currentEpisodeIndexRef = useRef(currentEpisodeIndex);
+  // —— 自动缓存（当前集+下一集，看完的集清理）——
+  const watchedRatiosRef = useRef<Record<string, number>>({});
+  const autoReportRef = useRef<{ key: string; url: string } | null>(null);
 
   // 同步最新值到 refs
   useEffect(() => {
@@ -1066,6 +1069,12 @@ function PlayPageClient() {
     const currentTime = player.currentTime || 0;
     const duration = player.duration || 0;
 
+    // 记录观看进度比例（自动缓存「看完的集自动清理」的判定依据）
+    if (duration > 0) {
+      const ratioKey = `${currentSourceRef.current}-${currentIdRef.current}-${currentEpisodeIndexRef.current}`;
+      watchedRatiosRef.current[ratioKey] = currentTime / duration;
+    }
+
     // 如果播放时间太短（少于5秒）或者视频时长无效，不保存
     if (currentTime < 1 || !duration) {
       return;
@@ -1107,6 +1116,21 @@ function PlayPageClient() {
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'hidden') {
         saveCurrentPlayProgress();
+        // 看完（≥90%）当前集后离开页面：上报清理该集缓存
+        try {
+          const ratioKey = `${currentSourceRef.current}-${currentIdRef.current}-${currentEpisodeIndexRef.current}`;
+          const ratio = watchedRatiosRef.current[ratioKey] ?? 0;
+          const url = detailRef.current?.episodes?.[currentEpisodeIndexRef.current];
+          if (ratio >= 0.9 && url && navigator.sendBeacon) {
+            navigator.sendBeacon(
+              '/api/video-cache/auto',
+              new Blob(
+                [JSON.stringify({ finishedUrl: url, finishedRatio: ratio })],
+                { type: 'application/json' }
+              )
+            );
+          }
+        } catch {}
       }
     };
 
@@ -1198,6 +1222,47 @@ function PlayPageClient() {
       }
     })();
   }, [canManageCache, episodeUrl]);
+
+  // —— 自动缓存上报：当前集与下一集排队缓存；离开看完（≥90%）的集时触发清理 ——
+  useEffect(() => {
+    if (!detail || !episodeUrl) return;
+    const reportKey = `${currentSource}-${currentId}-${currentEpisodeIndex}`;
+    const prev = autoReportRef.current;
+    let finishedUrl: string | undefined;
+    let finishedRatio: number | undefined;
+    if (prev && prev.key !== reportKey) {
+      const ratio = watchedRatiosRef.current[prev.key] ?? 0;
+      if (ratio >= 0.9) {
+        finishedUrl = prev.url;
+        finishedRatio = ratio;
+      }
+    }
+    autoReportRef.current = { key: reportKey, url: episodeUrl };
+
+    const nextUrl = detail.episodes?.[currentEpisodeIndex + 1] || undefined;
+    void (async () => {
+      try {
+        const resp = await fetch('/api/video-cache/auto', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            currentUrl: episodeUrl,
+            nextUrl,
+            finishedUrl,
+            finishedRatio,
+            title: videoTitle,
+            source: currentSource,
+            vid: currentId,
+            epIndex: currentEpisodeIndex,
+            epTotal: totalEpisodes,
+          }),
+        });
+      } catch {
+        // 上报失败不影响播放
+      }
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentEpisodeIndex, episodeUrl]);
 
   // 逐批缓存该集分片，直到 done（已缓存的分片会跳过，重复调用即「更新/补全缓存」）
   const handleCacheEpisode = async () => {
@@ -1689,6 +1754,11 @@ function PlayPageClient() {
       artPlayerRef.current.on('video:ended', () => {
         const d = detailRef.current;
         const idx = currentEpisodeIndexRef.current;
+        // 看完标记：比例置 1，供自动缓存「看完自动清理」判定
+        try {
+          const ratioKey = `${currentSourceRef.current}-${currentIdRef.current}-${idx}`;
+          watchedRatiosRef.current[ratioKey] = 1;
+        } catch {}
         if (d && d.episodes && idx < d.episodes.length - 1) {
           setTimeout(() => {
             setCurrentEpisodeIndex(idx + 1);

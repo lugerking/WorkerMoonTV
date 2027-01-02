@@ -39,6 +39,7 @@ export async function POST(request: NextRequest) {
       DisableYellowFilter,
       ImageCacheLimit,
       VideoCacheLimitGB,
+      AutoCacheEnabled,
     } = body as {
       SiteName: string;
       Announcement: string;
@@ -49,6 +50,7 @@ export async function POST(request: NextRequest) {
       DisableYellowFilter: boolean;
       ImageCacheLimit: number;
       VideoCacheLimitGB: number;
+      AutoCacheEnabled: boolean;
     };
 
     // 参数校验
@@ -61,7 +63,8 @@ export async function POST(request: NextRequest) {
       typeof DoubanProxy !== 'string' ||
       typeof DisableYellowFilter !== 'boolean' ||
       typeof ImageCacheLimit !== 'number' ||
-      typeof VideoCacheLimitGB !== 'number'
+      typeof VideoCacheLimitGB !== 'number' ||
+      typeof AutoCacheEnabled !== 'boolean'
     ) {
       return NextResponse.json({ error: '参数格式错误' }, { status: 400 });
     }
@@ -85,6 +88,7 @@ export async function POST(request: NextRequest) {
       DisableYellowFilter,
       ImageCacheLimit: Math.max(0, Math.floor(ImageCacheLimit)),
       VideoCacheLimitGB: Math.max(0, Number(VideoCacheLimitGB) || 0),
+      AutoCacheEnabled,
     };
 
     // 写入 KV（仅「站点设置」分片）

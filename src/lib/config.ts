@@ -162,6 +162,7 @@ async function initConfig() {
             AllowRegister: process.env.NEXT_PUBLIC_ENABLE_REGISTER === 'true',
             ImageCacheLimit: DEFAULT_IMAGE_CACHE_LIMIT,
             VideoCacheLimitGB: DEFAULT_VIDEO_CACHE_LIMIT_GB,
+            AutoCacheEnabled: false,
           },
           SourceConfig: apiSiteEntries.map(([key, site]) => ({
             key,
@@ -207,6 +208,7 @@ async function initConfig() {
         AllowRegister: process.env.NEXT_PUBLIC_ENABLE_REGISTER === 'true',
         ImageCacheLimit: DEFAULT_IMAGE_CACHE_LIMIT,
         VideoCacheLimitGB: DEFAULT_VIDEO_CACHE_LIMIT_GB,
+        AutoCacheEnabled: false,
         },
       SourceConfig: Object.entries(fileConfig.api_site).map(([key, site]) => ({
         key,
@@ -369,6 +371,7 @@ export async function resetConfig() {
       AllowRegister: process.env.NEXT_PUBLIC_ENABLE_REGISTER === 'true',
       ImageCacheLimit: DEFAULT_IMAGE_CACHE_LIMIT,
       VideoCacheLimitGB: DEFAULT_VIDEO_CACHE_LIMIT_GB,
+      AutoCacheEnabled: false,
       },
     SourceConfig: apiSiteEntries.map(([key, site]) => ({
       key,

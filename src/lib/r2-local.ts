@@ -54,6 +54,49 @@ function baseDir(scope: string): string {
   return path.join(root, scope);
 }
 
+/**
+ * 对账：扫描视频缓存磁盘目录，返回每个集目录的实际字节数。
+ * 用于把旧版本写入、无运行时账本的数据对齐到 vc:size（进程内只跑一次）。
+ * 任何失败返回空对象（对账尽力而为）。
+ */
+export async function reconcileLocalVideoCache(): Promise<Record<string, number>> {
+  const result: Record<string, number> = {};
+  try {
+    const root = path.join(baseDir('video'), 'v');
+    const entries = await fsp.readdir(root, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.name === 'sub') continue;
+      const bytes = await dirBytes(path.join(root, entry.name));
+      if (bytes > 0) result[entry.name] = bytes;
+    }
+  } catch {
+    // ignore
+  }
+  return result;
+}
+
+async function dirBytes(dir: string): Promise<number> {
+  let total = 0;
+  try {
+    const items = await fsp.readdir(dir, { withFileTypes: true });
+    for (const item of items) {
+      const full = path.join(dir, item.name);
+      if (item.isDirectory()) {
+        total += await dirBytes(full);
+      } else {
+        try {
+          total += (await fsp.stat(full)).size;
+        } catch {
+          // ignore
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return total;
+}
+
 /** 校验并解析对象键为安全路径：防止路径穿越 */
 function safePath(root: string, key: string): string {
   if (!key || key.startsWith('/') || key.includes('\\')) {

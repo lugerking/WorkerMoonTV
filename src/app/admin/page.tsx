@@ -63,6 +63,7 @@ interface SiteConfig {
   DisableYellowFilter: boolean;
   ImageCacheLimit: number;
   VideoCacheLimitGB: number;
+  AutoCacheEnabled: boolean;
 }
 
 // 视频源数据类型
@@ -1309,6 +1310,7 @@ const SiteConfigComponent = ({ config }: { config: AdminConfig | null }) => {
     DisableYellowFilter: false,
     ImageCacheLimit: 500,
     VideoCacheLimitGB: 5,
+    AutoCacheEnabled: false,
   });
   // 保存状态
   const [saving, setSaving] = useState(false);
@@ -1329,6 +1331,7 @@ const SiteConfigComponent = ({ config }: { config: AdminConfig | null }) => {
           typeof config.SiteConfig.VideoCacheLimitGB === 'number'
             ? config.SiteConfig.VideoCacheLimitGB
             : 5,
+        AutoCacheEnabled: config.SiteConfig.AutoCacheEnabled === true,
       });
     }
   }, [config]);
@@ -1579,6 +1582,31 @@ const SiteConfigComponent = ({ config }: { config: AdminConfig | null }) => {
           R2，总占用超过该上限时按「最近访问」整集淘汰（每日 22:00
           自动执行，也可在下方立即淘汰）。填 0 表示不限制。注意单集视频通常
           200MB～1GB，请结合 R2 容量设置。
+        </p>
+      </div>
+
+      {/* 自动缓存开关 */}
+      <div>
+        <label className='flex items-center gap-2 cursor-pointer'>
+          <input
+            type='checkbox'
+            checked={siteSettings.AutoCacheEnabled}
+            onChange={(e) =>
+              setSiteSettings((prev) => ({
+                ...prev,
+                AutoCacheEnabled: e.target.checked,
+              }))
+            }
+            className='w-4 h-4 accent-green-600'
+          />
+          <span className='text-sm font-medium text-gray-700 dark:text-gray-300'>
+            自动缓存正在播放与下一集
+          </span>
+        </label>
+        <p className='mt-1 text-xs text-gray-500 dark:text-gray-400'>
+          开启后，播放页会自动把当前集与下一集缓存到
+          R2；看完（进度 ≥90%
+          后离开该集）的缓存自动清理，磁盘占用始终滚动保持在「正在看 + 接下来要看」的内容上。正在被任何人观看的集不会被清理。
         </p>
       </div>
 

@@ -38,7 +38,7 @@ export interface R2BucketLike {
   }>;
 }
 
-import { getLocalDiskBucket } from './r2-local';
+import { getLocalDiskBucket, reconcileLocalVideoCache } from './r2-local';
 import { filterM3u8Ads } from './m3u8-filter';
 import { getVideoRuntime } from './video-cache-runtime';
 import { DEFAULT_VIDEO_CACHE_LIMIT_GB, getConfig } from './config';
@@ -373,7 +373,7 @@ export interface CacheBatchResult {
  * 顶级列表可能是多码率 master（引用的是子播放列表），需下钻一层取得分片；
  * 多码率只跟踪第一路，避免整集缓存体积失控。
  */
-async function resolveSegments(epHash: string, refs: string[]): Promise<string[]> {
+export async function resolveSegments(epHash: string, refs: string[]): Promise<string[]> {
   const segments: string[] = [];
   let followed = false;
   for (const ref of refs) {
@@ -414,6 +414,22 @@ export async function cacheSegmentBatch(
 
   const { epHash, refs } = await getOrCreatePlaylist(episodeUrl, title, extra);
   const segments = await resolveSegments(epHash, refs);
+  return cacheSegmentsByList(bucket, epHash, segments, offset, episodeUrl, title, extra);
+}
+
+/**
+ * 对已解析的分片列表缓存一批（供批量接口与自动缓存复用；自动缓存整集时
+ * 只解析一次播放列表，逐批循环调用本函数，避免每批重复回源子列表）。
+ */
+export async function cacheSegmentsByList(
+  bucket: R2BucketLike,
+  epHash: string,
+  segments: string[],
+  offset: number,
+  episodeUrl: string,
+  title?: string,
+  extra?: EpisodeMeta
+): Promise<CacheBatchResult> {
   const batch = segments.slice(offset, offset + CACHE_BATCH_SIZE);
 
   let cachedNow = 0;
@@ -469,6 +485,10 @@ export async function cacheSegmentBatch(
         String(prevBytes + bytesAdded)
       ),
     });
+  }
+  // 同步运行时容量账本（批量写入也计入，账本保持磁盘真值）
+  if (bytesAdded > 0) {
+    await getVideoRuntime().addSize(epHash, bytesAdded).catch(() => undefined);
   }
 
   const nextOffset = offset + batch.length;
@@ -537,6 +557,31 @@ export async function listEpisodes(bucketArg?: R2BucketLike): Promise<EpisodeEnt
   const bucket = bucketArg ?? getVideoCacheBucket();
   if (!bucket) return [];
 
+  // 磁盘对账（仅本地存储、每进程一次）：旧版本写入的数据没有运行时账本，
+  // 扫描磁盘把每集真实占用写入账本，作为统计与淘汰的权威依据
+  if (!ledgerReconciled) {
+    ledgerReconciled = true;
+    try {
+      const hasR2 = !!getCloudflareContext()?.env?.VIDEO_CACHE;
+      if (!hasR2) {
+        runInBackground(
+          (async () => {
+            const runtime = getVideoRuntime();
+            const diskSizes = await reconcileLocalVideoCache();
+            for (const [hash, bytes] of Object.entries(diskSizes)) {
+              if (!(bytes > (await runtime.getSize(hash)))) {
+                continue;
+              }
+              await runtime.setSize(hash, bytes);
+            }
+          })()
+        );
+      }
+    } catch {
+      // ignore
+    }
+  }
+
   const prefixes: string[] = [];
   let cursor: string | undefined;
   do {
@@ -573,6 +618,17 @@ export async function listEpisodes(bucketArg?: R2BucketLike): Promise<EpisodeEnt
       console.error('[video-cache] 读取集信息失败:', epHash, err);
     }
   }
+  // 合并运行时账本：账本反映磁盘真实占用（实时/预取/批量写入 + 对账），
+  // 元数据只覆盖批量写入，以账本为准（无账本的环境回退元数据）
+  try {
+    const sizes = await getVideoRuntime().getAllSizes();
+    for (const entry of entries) {
+      const ledger = sizes[entry.epHash];
+      if (ledger > entry.bytes) entry.bytes = ledger;
+    }
+  } catch {
+    // ignore
+  }
   return entries.sort((a, b) => b.lastAccess - a.lastAccess);
 }
 
@@ -586,10 +642,25 @@ export async function getVideoCacheStats(): Promise<VideoCacheStats> {
   const bucket = getVideoCacheBucket();
   if (!bucket) return { available: false, episodes: 0, bytes: 0 };
   const entries = await listEpisodes();
+  // 合并运行时容量账本：批量写入记在播放列表元数据，实时/预取写入记在账本，
+  // 两者不相交，相加才是真实占用；账本中存在但无播放列表的集（换源分片目录）也要计入
+  const byHash = new Map(entries.map((e) => [e.epHash, e]));
+  let runtimeOnly = 0;
+  try {
+    const sizes = await getVideoRuntime().getAllSizes();
+    for (const [hash, size] of Object.entries(sizes)) {
+      if (!(size > 0)) continue;
+      const entry = byHash.get(hash);
+      if (entry) entry.bytes += size;
+      else runtimeOnly += size;
+    }
+  } catch {
+    // ignore
+  }
   return {
     available: true,
     episodes: entries.length,
-    bytes: entries.reduce((sum, e) => sum + e.bytes, 0),
+    bytes: entries.reduce((sum, e) => sum + e.bytes, 0) + runtimeOnly,
   };
 }
 
@@ -678,19 +749,9 @@ export async function evictVideoCache(
 
   const runtime = getVideoRuntime();
   const isActive = opts?.isActive ?? ((h: string) => runtime.isActive(h));
-  const getSize = opts?.getSize ?? ((h: string) => runtime.getSize(h));
 
+  // listEpisodes 内部已合并运行时账本（账本>元数据时取账本）
   const entries = await listEpisodes(bucket);
-  // 容量账本相加：元数据记录「缓存本集」批量写入，运行时账本记录实时播放/预取写入，
-  // 两者跟踪不相交的分片集合，相加才完整；取大会低估占用导致磁盘写满
-  for (const entry of entries) {
-    try {
-      const runtimeSize = await getSize(entry.epHash);
-      if (runtimeSize > 0) entry.bytes += runtimeSize;
-    } catch {
-      // ignore
-    }
-  }
   const beforeBytes = entries.reduce((sum, e) => sum + e.bytes, 0);
   const result: EvictResult = { ...empty, beforeBytes, afterBytes: beforeBytes };
   if (beforeBytes <= limitBytes) return result;
@@ -743,6 +804,8 @@ export const PREFETCH_MAX_WINDOW = 12;
 const PLAYLIST_INDEX_MAX = 64;
 /** 预取写入累计到该值触发一次容量检查（用配置上限，不再硬编码） */
 const EVICT_CHECK_EVERY = 40;
+/** 磁盘对账标记（每进程一次） */
+let ledgerReconciled = false;
 
 /** 依据上游速度（KB/ms）计算预取窗口；null 表示尚无测速数据 */
 export function prefetchWindowForSpeed(kbPerMs: number | null | undefined): number {

@@ -181,9 +181,9 @@ describe('容量淘汰（保护活跃集 + 运行时容量账本）', () => {
       getSize: (h) => store.getSize(h),
     });
 
-    // 元数据账本 200，运行时账本 +800 → 有效 1000 → 需淘汰
-    // a 淘汰后 1000-900=100 ≤ 300，b 保留
-    expect(result.beforeBytes).toBe(1000);
+    // 元数据账本 100，运行时账本 800 → 取大者 900（账本为磁盘真值）
+    // a 淘汰后 900-800=100 ≤ 300，b 保留
+    expect(result.beforeBytes).toBe(900);
     expect(result.removedEpisodes).toBe(1);
     expect(result.afterBytes).toBe(100);
     expect(bucket.deleted.some((k) => k.startsWith('v/a/'))).toBe(true);

@@ -15,6 +15,8 @@ export interface AdminConfig {
     ImageCacheLimit: number;
     /** 视频缓存容量上限（GB）：超过后按「最近访问」整集淘汰（0 表示不限制） */
     VideoCacheLimitGB: number;
+    /** 自动缓存：开启后自动缓存正在播放与下一集，看完（≥90%）的集自动清理 */
+    AutoCacheEnabled: boolean;
   };
   SourceConfig: {
     key: string;
